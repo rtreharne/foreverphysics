@@ -329,6 +329,7 @@ body {
   grid-template-columns: auto minmax(0, 1fr);
   align-items: start;
   gap: 0.85rem;
+  box-sizing: border-box;
   width: 100%;
   padding: 0.95rem 1rem;
   border: 0;
@@ -9350,7 +9351,6 @@ body.app-body--canvas-theme {
     0 18px 30px rgba(153, 92, 0, 0.16);
 }
 
-.preview-welcome-action.button.is-start-here::after,
 .preview-quiz-controls.is-start-here::after {
   content: "Start here";
   position: absolute;
@@ -9451,6 +9451,10 @@ body.app-body--canvas-theme {
 }
 
 @media (max-width: 640px) {
+  .preview-conversation-time {
+    display: none;
+  }
+
   .preview-welcome-action.button,
   .preview-welcome-action.button.secondary {
     width: 100%;
