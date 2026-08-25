@@ -58,6 +58,7 @@ OPENAI_API_KEY=your-openai-api-key
 OPENAI_MODEL=gpt-4.1
 OPENAI_QUESTION_MODEL=gpt-4.1
 OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=False
 CELERY_BROKER_URL=
 CELERY_RESULT_BACKEND=
 CELERY_TASK_ALWAYS_EAGER=False
@@ -112,7 +113,7 @@ Then open `http://127.0.0.1:8000/` or `http://127.0.0.1:8000/app/login/` to sign
 
 ## Notes
 
-- Standalone learning objectives and block/course summaries use the OpenAI API when `OPENAI_API_KEY` is set, with heuristic fallback if the API is unavailable.
+- Standalone learning objectives and block/course summaries use the OpenAI API when `OPENAI_API_KEY` is set. Generation failures are surfaced by default; set `BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True` only when heuristic fallback is explicitly desired.
 - The standalone app uses a custom Django user model plus course, enrolment, content-ingestion, question-bank, practice, and validation tables under the `standalone` app.
 - Supported standalone upload types are `.html`, `.docx`, `.pdf`, `.txt`, `.R`, `.py`, `.ipynb`, `.Rmd`, `.md`, `.pptx`, and `.xlsx`.
 - Standalone validation v1 currently generates printable PDF packs with QR identifiers; live scan/OMR capture is still a later step.

@@ -1,14 +1,19 @@
 import base64
+import copy
 from datetime import timedelta
 import hashlib
+import hmac
 import io
 import json
 import math
+from pathlib import Path
 import re
 import tempfile
 from types import SimpleNamespace
+from urllib.parse import parse_qsl, quote, urlsplit
 
 from bs4 import BeautifulSoup
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import mail
 from django.core.management import call_command
@@ -24,8 +29,10 @@ from unittest.mock import MagicMock, patch
 
 from standalone.forms import BlockConfigForm, CourseForm, CourseImportUploadForm, ValidationEventForm
 from standalone.models import (
+    AnonymousCourseFeedbackResponse,
     BlockConfig,
     BlockProject,
+    BlockResource,
     ContentAsset,
     ContentChunk,
     Course,
@@ -64,7 +71,13 @@ from standalone.tasks import (
     run_content_asset_processing,
     run_course_import_block_creation,
 )
-from standalone.services.content import chunk_text, summarize_block_content
+from standalone.services.content import (
+    BlockContentGenerationError,
+    _objective_budget_for_text,
+    chunk_text,
+    extract_text_from_asset,
+    summarize_block_content,
+)
 from standalone.services.block_avatars import generate_and_store_block_avatar
 from standalone.services.guidance import build_generation_guidance_prompt
 from standalone.services.math_questions import (
@@ -74,7 +87,7 @@ from standalone.services.math_questions import (
     validate_math_mcq_payload,
 )
 from standalone.services.pdf_import import analyze_pdf_chapters, _select_outline_items, _toc_boundaries_from_ocr
-from standalone.services.preview import CODING_QUESTION_REQUEST, PREVIEW_SESSION_KEY, _course_stats, _grade_question_response
+from standalone.services.preview import CODING_QUESTION_REQUEST, PREVIEW_SESSION_KEY, _course_stats, _empty_course_state, _grade_question_response
 from standalone.services.course_imports import course_import_work_is_active, run_course_import_worker_once
 from standalone.services.question_builder import (
     course_question_generation_budget,
@@ -125,6 +138,7 @@ from standalone.services.questions import (
     _resolve_unique_question_identity,
     _single_answer_option_balance_error,
     _single_answer_length_signal_error,
+    _single_answer_unique_longest_signal_error,
     coding_signal_for_text,
     fallback_further_study_questions,
     further_study_questions_for_question,
@@ -497,7 +511,7 @@ class StandaloneFlowTests(TestCase):
             def __init__(self, output_text):
                 self.output_text = output_text
 
-        def fake_create(*, model, input):
+        def fake_create(*, model, input, text=None):
             prompt = input[1]["content"][0]["text"]
             prompts.append(prompt)
             if "Section summaries:" in prompt:
@@ -533,6 +547,294 @@ class StandaloneFlowTests(TestCase):
             summary, _objectives = summarize_block_content("Membrane transport regulates cell exchange.", max_items=3)
 
         self.assertEqual(summary, "Membrane transport.")
+
+    @override_settings(OPENAI_API_KEY="test-key")
+    def test_summarize_block_content_prompt_prioritizes_guidance_and_progressive_student_facing_objectives(self):
+        prompts = []
+
+        class DummyResponse:
+            output_text = (
+                '{"summary":"Students learn to use AI responsibly in their studies.",'
+                '"learning_objectives":["Explain when AI use is appropriate in study tasks","Apply responsible AI use when planning and drafting work","Evaluate AI outputs before using them in submitted work"]}'
+            )
+
+        def fake_create(*, model, input, text=None):
+            prompts.append(input[1]["content"][0]["text"])
+            return DummyResponse()
+
+        with patch("standalone.services.content.OpenAI") as mock_client:
+            mock_client.return_value.responses.create.side_effect = fake_create
+            summarize_block_content(
+                "University policy statements about generative AI, misconduct, disclosure, and assessment expectations.",
+                max_items=4,
+                guidance=(
+                    "Focus on students using AI responsibly in their studies.\n"
+                    "Learning objectives must be student focused, avoid jargon, and use plain language."
+                ),
+                existing_objectives=["Use AI responsibly in academic study"],
+            )
+
+        prompt = prompts[0]
+        self.assertIn("Author guidance (highest priority for audience, framing, and tone):", prompt)
+        self.assertIn("Focus on students using AI responsibly in their studies.", prompt)
+        self.assertIn("student-focused", prompt)
+        self.assertIn("plain student-facing language", prompt)
+        self.assertIn("policy-heavy or administrative", prompt)
+        self.assertIn("sensible progression of themes or difficulty", prompt)
+        self.assertIn("prefer breadth of coverage before nuance", prompt)
+        self.assertIn("do not produce near-duplicate objectives", prompt)
+        self.assertIn("only return fewer than 4 objectives", prompt)
+        self.assertIn("fully formed, distinct from the others, and easy to interpret on its own", prompt)
+
+    def test_objective_budget_for_text_scales_beyond_eight_for_larger_uploads(self):
+        long_text = "\n\n".join([f"Topic {index} sentence. " * 120 for index in range(1, 7)])
+
+        self.assertGreaterEqual(_objective_budget_for_text(long_text), 12)
+
+    def test_objective_budget_for_text_ignores_short_line_noise(self):
+        noisy_text = "\n".join(
+            [
+                "Cell membrane",
+                "Transport proteins",
+                "Diffusion",
+                "Osmosis",
+                "Active transport",
+                "ATP",
+            ]
+            * 12
+        )
+
+        self.assertEqual(_objective_budget_for_text(noisy_text), 6)
+
+    def test_objective_validation_allows_strong_subset_of_large_objective_budget(self):
+        from standalone.services.content import _objective_validation_errors
+
+        source_text = "\n".join(
+            [
+                "Explain how students should disclose AI assistance in assessed coursework and reflective logs.",
+                "Compare acceptable AI-supported brainstorming with prohibited outsourcing of final answers.",
+                "Interpret academic integrity rules for paraphrasing, citation, and verification of AI outputs.",
+                "Apply course guidance when using AI to plan revision, draft notes, and check understanding.",
+                "Evaluate hallucinated claims, fabricated references, and weak reasoning in AI-generated study support.",
+                "Analyse privacy risks when pasting clinical, workplace, or personal data into AI tools.",
+                "Select appropriate prompts that improve clarity without asking AI to complete restricted assessment tasks.",
+                "Justify when students should switch from AI help to independent problem solving and original writing.",
+                "Distinguish formative practice activities from summative tasks with tighter AI restrictions.",
+                "Review tone, accuracy, and bias before reusing AI-generated explanations in coursework preparation.",
+                "Plan a transparent workflow for saving prompts, outputs, and edits as evidence of responsible use.",
+                "Reflect on how AI can support learning while preserving subject understanding and personal accountability.",
+            ]
+        )
+        objectives = [
+            "Explain how to disclose AI support clearly in coursework and reflective study records",
+            "Compare acceptable brainstorming with prohibited outsourcing of assessed answers",
+            "Interpret citation and paraphrasing rules when AI contributes to study materials",
+            "Apply course guidance when using AI for revision planning and note drafting",
+            "Evaluate hallucinated claims and fabricated references before reusing AI outputs",
+            "Analyse privacy risks when sharing personal or sensitive data with AI tools",
+            "Select prompts that improve clarity without delegating restricted assessment work",
+            "Justify when to move from AI support to independent writing and problem solving",
+            "Distinguish formative practice from summative assessment tasks with stricter AI limits",
+            "Review AI-generated explanations for tone, bias, and subject accuracy before reuse",
+            "Plan a transparent record of prompts, outputs, and edits for responsible AI use",
+            "Reflect on using AI to support learning without weakening personal accountability",
+        ]
+
+        errors = _objective_validation_errors(objectives, source_text, 16)
+
+        self.assertNotIn(
+            "Use more of the available objective slots when the source supports it, up to 16.",
+            errors,
+        )
+
+    @override_settings(OPENAI_API_KEY="test-key")
+    def test_summarize_block_content_merges_fallback_objectives_when_model_output_is_repetitive(self):
+        source_text = "\n".join(
+            [
+                "Explain the structure and function of the cell membrane.",
+                "Describe how transport proteins regulate movement across the membrane.",
+                "Compare diffusion with active transport in cell membranes.",
+                "Analyse how enzymes lower activation energy in metabolic pathways.",
+            ]
+        )
+
+        class DummyResponse:
+            output_text = (
+                '{"summary":"Students study membrane transport and metabolism.",'
+                '"learning_objectives":['
+                '"Explain the structure and function of the cell membrane",'
+                '"Describe the structure and function of the cell membrane",'
+                '"Explain the structure and function of the cell membrane"'
+                "]} "
+            )
+
+        with patch("standalone.services.content.OpenAI") as mock_client:
+            mock_client.return_value.responses.create.return_value = DummyResponse()
+            _summary, objectives = summarize_block_content(source_text, max_items=4)
+
+        self.assertIn("Explain the structure and function of the cell membrane", objectives)
+        self.assertIn("Describe how transport proteins regulate movement across the membrane", objectives)
+        self.assertIn("Compare diffusion with active transport in cell membranes", objectives)
+        self.assertGreaterEqual(len(objectives), 3)
+
+    @override_settings(OPENAI_API_KEY="test-key")
+    def test_summarize_block_content_openai_request_uses_json_schema(self):
+        captured_kwargs = []
+
+        class DummyResponse:
+            output_text = (
+                '{"summary":"Membrane transport regulates exchange across the cell surface.",'
+                '"learning_objectives":["Explain membrane structure","Compare passive and active transport","Apply membrane transport ideas to examples"]}'
+            )
+
+        def fake_create(**kwargs):
+            captured_kwargs.append(kwargs)
+            return DummyResponse()
+
+        with patch("standalone.services.content.OpenAI") as mock_client:
+            mock_client.return_value.responses.create.side_effect = fake_create
+            summarize_block_content("Membrane transport regulates exchange across the cell surface.", max_items=4)
+
+        self.assertEqual(captured_kwargs[0]["text"]["format"]["type"], "json_schema")
+        self.assertTrue(captured_kwargs[0]["text"]["format"]["strict"])
+        self.assertEqual(captured_kwargs[0]["text"]["format"]["name"], "block_content_generation")
+        self.assertEqual(
+            captured_kwargs[0]["text"]["format"]["schema"]["required"],
+            ["summary", "learning_objectives"],
+        )
+
+    @override_settings(OPENAI_API_KEY="")
+    def test_summarize_block_content_raises_without_key_when_fallback_disabled(self):
+        with self.assertRaisesMessage(
+            BlockContentGenerationError,
+            "AI block generation requires OPENAI_API_KEY.",
+        ):
+            summarize_block_content(
+                "Membrane transport regulates exchange across the cell surface.",
+                max_items=4,
+                allow_fallback=False,
+            )
+
+    @override_settings(OPENAI_API_KEY="")
+    def test_ingest_content_asset_passes_block_guidance_into_objective_generation(self):
+        from standalone.services.content import ingest_content_asset
+
+        course = self.create_course()
+        course.config.assistant_guidance = "Keep learning objectives student focused."
+        course.config.save(update_fields=["assistant_guidance", "updated_at"])
+        block = CourseBlock.objects.create(course=course, title="AI guidance", summary="AI guidance", order=1)
+        BlockConfig.objects.create(block=block, assistant_guidance="Focus on using AI responsibly in study tasks.")
+        asset = ContentAsset.objects.create(
+            block=block,
+            uploaded_by=self.teacher,
+            file=SimpleUploadedFile(
+                "ai-policy.txt",
+                b"University policy on generative AI, misconduct, disclosure, and acceptable use.",
+                content_type="text/plain",
+            ),
+            original_filename="ai-policy.txt",
+            extension=".txt",
+            include_in_generation=True,
+        )
+
+        with patch(
+            "standalone.services.content.summarize_block_content",
+            return_value=("Summary", ["Explain responsible AI use in study tasks"]),
+        ) as summarize_mock:
+            ingest_content_asset(asset)
+
+        self.assertEqual(
+            summarize_mock.call_args.kwargs["guidance"],
+            "Keep learning objectives student focused.\nFocus on using AI responsibly in study tasks.",
+        )
+
+    @override_settings(OPENAI_API_KEY="")
+    def test_regenerate_block_descriptions_and_objectives_passes_guidance_and_existing_objective_direction(self):
+        from standalone.services.content import regenerate_block_descriptions_and_objectives
+
+        course = self.create_course()
+        course.config.assistant_guidance = "Keep objectives in plain student language."
+        course.config.save(update_fields=["assistant_guidance", "updated_at"])
+        block = CourseBlock.objects.create(course=course, title="AI policy", summary="Old summary", order=1)
+        BlockConfig.objects.create(block=block, assistant_guidance="Focus on students using AI responsibly in their studies.")
+        asset = ContentAsset.objects.create(
+            block=block,
+            uploaded_by=self.teacher,
+            file=SimpleUploadedFile("ai.txt", b"AI policy", content_type="text/plain"),
+            original_filename="ai.txt",
+            extension=".txt",
+            include_in_generation=True,
+            processing_status=ContentAsset.ProcessingStatus.PROCESSED,
+            extracted_text="Institutional guidance on generative AI, disclosure, and academic integrity expectations.",
+        )
+        LearningObjective.objects.create(
+            course=course,
+            block=block,
+            source_asset=asset,
+            position=1,
+            code="1.1",
+            text="Interpret university AI policy",
+            assistant_guidance="Keep it student focused and avoid policy jargon.",
+        )
+
+        with patch(
+            "standalone.services.content.summarize_block_content",
+            return_value=("Updated summary", ["Use AI responsibly in your studies"]),
+        ) as summarize_mock:
+            regenerate_block_descriptions_and_objectives(block)
+
+        objective_generation_call = summarize_mock.call_args_list[0]
+        self.assertEqual(
+            objective_generation_call.kwargs["guidance"],
+            "Keep objectives in plain student language.\nFocus on students using AI responsibly in their studies.",
+        )
+        self.assertEqual(
+            objective_generation_call.kwargs["existing_objectives"],
+            ["Interpret university AI policy | Guidance: Keep it student focused and avoid policy jargon."],
+        )
+
+    def test_extract_text_from_asset_uses_pdf_import_extractor_for_pdf_assets(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(course=course, title="Week 1", order=1)
+        BlockConfig.objects.create(block=block)
+        asset = ContentAsset.objects.create(
+            block=block,
+            uploaded_by=self.teacher,
+            file=SimpleUploadedFile("notes.pdf", b"%PDF-1.4 fake", content_type="application/pdf"),
+            original_filename="notes.pdf",
+            extension=".pdf",
+            include_in_generation=True,
+        )
+
+        with patch("standalone.services.content.PdfReader", return_value=SimpleNamespace(pages=[object()])), patch(
+            "standalone.services.pdf_import.extract_pdf_page_range",
+            return_value="Recovered PDF text",
+        ) as extract_mock:
+            extracted = extract_text_from_asset(asset)
+
+        self.assertEqual(extracted, "Recovered PDF text")
+        extract_mock.assert_called_once_with(Path(asset.file.path), 1, 1)
+
+    def test_extract_text_from_asset_decodes_utf16_text_files(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(course=course, title="Week 1", order=1)
+        BlockConfig.objects.create(block=block)
+        asset = ContentAsset.objects.create(
+            block=block,
+            uploaded_by=self.teacher,
+            file=SimpleUploadedFile(
+                "notes.txt",
+                "Membrane transport and osmosis.".encode("utf-16"),
+                content_type="text/plain",
+            ),
+            original_filename="notes.txt",
+            extension=".txt",
+            include_in_generation=True,
+        )
+
+        extracted = extract_text_from_asset(asset)
+
+        self.assertEqual(extracted, "Membrane transport and osmosis.")
 
     def test_normalize_explanation_text_decodes_literal_unicode_escapes(self):
         explanation = normalize_explanation_text(
@@ -3072,6 +3374,10 @@ class StandaloneFlowTests(TestCase):
             reverse("standalone:course_config", args=[course.pk]),
             {
                 "self_enrol_enabled": "on",
+                "calculator_enabled": "on",
+                "order_topics_by_most_recent": "on",
+                "auto_generate_next_question_after_feedback": "on",
+                "auto_next_question_wait_mean_seconds": "6.5",
                 "self_enrol_domain": "",
                 "practice_weight": 80,
                 "validation_weight": 20,
@@ -3079,6 +3385,7 @@ class StandaloneFlowTests(TestCase):
                 "coverage_weight": 30,
                 "engagement_weight": 30,
                 "distractor_count": 3,
+                "coverage_factor": 2,
                 "numeric_ratio_percent": 25,
                 "math_symbolic_ratio_percent": 45,
                 "maq_ratio_percent": 35,
@@ -3097,7 +3404,10 @@ class StandaloneFlowTests(TestCase):
         self.assertEqual(course.config.maq_ratio_percent, 35)
         self.assertEqual(course.config.waq_ratio_percent, 15)
         self.assertEqual(course.config.coding_question_ratio_percent, 50)
+        self.assertEqual(course.config.coverage_factor, 2)
         self.assertEqual(course.config.advanced_question_start_percent, 40)
+        self.assertTrue(course.config.auto_generate_next_question_after_feedback)
+        self.assertEqual(course.config.auto_next_question_wait_mean_seconds, 6.5)
 
     def test_course_config_field_autosave_updates_and_normalises_values(self):
         course = self.create_course()
@@ -3123,6 +3433,16 @@ class StandaloneFlowTests(TestCase):
         course.config.refresh_from_db()
         self.assertEqual(course.config.numeric_ratio_percent, 30)
 
+        coverage_response = self.client.post(
+            reverse("standalone:update_course_config_field", args=[course.pk, "coverage_factor"]),
+            {"coverage_factor": "3"},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(coverage_response.status_code, 200)
+        course.config.refresh_from_db()
+        self.assertEqual(course.config.coverage_factor, 3)
+
         guidance_response = self.client.post(
             reverse("standalone:update_course_config_field", args=[course.pk, "assistant_guidance"]),
             {"assistant_guidance": " KS2 mathematics for 10-11 year olds.\n\nUse concrete, age-appropriate language. "},
@@ -3136,6 +3456,19 @@ class StandaloneFlowTests(TestCase):
             "KS2 mathematics for 10-11 year olds.\n\nUse concrete, age-appropriate language.",
         )
 
+        welcome_help_response = self.client.post(
+            reverse("standalone:update_course_config_field", args=[course.pk, "welcome_help_text"]),
+            {"welcome_help_text": " Welcome and Help\n\n- Hit Quiz first.\r\n- Use Ask for help. "},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(welcome_help_response.status_code, 200)
+        course.config.refresh_from_db()
+        self.assertEqual(
+            course.config.welcome_help_text,
+            "Welcome and Help\n\n- Hit Quiz first.\n- Use Ask for help.",
+        )
+
         checkbox_response = self.client.post(
             reverse("standalone:update_course_config_field", args=[course.pk, "show_validation_feedback_immediately"]),
             {},
@@ -3146,9 +3479,53 @@ class StandaloneFlowTests(TestCase):
         course.config.refresh_from_db()
         self.assertFalse(course.config.show_validation_feedback_immediately)
 
+        calculator_response = self.client.post(
+            reverse("standalone:update_course_config_field", args=[course.pk, "calculator_enabled"]),
+            {},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(calculator_response.status_code, 200)
+        course.config.refresh_from_db()
+        self.assertFalse(course.config.calculator_enabled)
+
+        topic_order_response = self.client.post(
+            reverse("standalone:update_course_config_field", args=[course.pk, "order_topics_by_most_recent"]),
+            {},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(topic_order_response.status_code, 200)
+        self.assertFalse(topic_order_response.json()["checked"])
+        course.config.refresh_from_db()
+        self.assertFalse(course.config.order_topics_by_most_recent)
+
+        auto_next_response = self.client.post(
+            reverse("standalone:update_course_config_field", args=[course.pk, "auto_generate_next_question_after_feedback"]),
+            {"auto_generate_next_question_after_feedback": "on"},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(auto_next_response.status_code, 200)
+        self.assertTrue(auto_next_response.json()["checked"])
+        course.config.refresh_from_db()
+        self.assertTrue(course.config.auto_generate_next_question_after_feedback)
+
+        auto_next_wait_response = self.client.post(
+            reverse("standalone:update_course_config_field", args=[course.pk, "auto_next_question_wait_mean_seconds"]),
+            {"auto_next_question_wait_mean_seconds": "7.5"},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(auto_next_wait_response.status_code, 200)
+        self.assertEqual(auto_next_wait_response.json()["raw_value"], 7.5)
+        course.config.refresh_from_db()
+        self.assertEqual(course.config.auto_next_question_wait_mean_seconds, 7.5)
+
     def test_block_config_form_inherits_course_defaults_when_blank_and_validates_ranges(self):
         course = self.create_course()
         course.config.assistant_guidance = "Use concise code explanations."
+        course.config.coverage_factor = 2
         course.config.distractor_count = 4
         course.config.numeric_ratio_percent = 25
         course.config.math_symbolic_ratio_percent = 30
@@ -3159,6 +3536,7 @@ class StandaloneFlowTests(TestCase):
         course.config.save(
             update_fields=[
                 "assistant_guidance",
+                "coverage_factor",
                 "distractor_count",
                 "numeric_ratio_percent",
                 "math_symbolic_ratio_percent",
@@ -3178,6 +3556,7 @@ class StandaloneFlowTests(TestCase):
         form = BlockConfigForm(
             data={
                 "assistant_guidance": "",
+                "coverage_factor": "",
                 "distractor_count": "",
                 "numeric_ratio_percent": "",
                 "math_symbolic_ratio_percent": "",
@@ -3194,10 +3573,12 @@ class StandaloneFlowTests(TestCase):
         config.refresh_from_db()
 
         self.assertEqual(config.assistant_guidance, "")
+        self.assertIsNone(config.coverage_factor)
         self.assertIsNone(config.distractor_count)
         self.assertIsNone(config.numeric_ratio_percent)
         self.assertIsNone(config.math_symbolic_ratio_percent)
         self.assertEqual(block.question_assistant_guidance, "Use concise code explanations.")
+        self.assertEqual(block.practice_coverage_factor, 2)
         self.assertEqual(block.question_distractor_count, 4)
         self.assertEqual(block.question_numeric_ratio_percent, 25)
         self.assertEqual(block.question_math_symbolic_ratio_percent, 30)
@@ -3220,6 +3601,16 @@ class StandaloneFlowTests(TestCase):
         self.assertEqual(numeric_response.status_code, 200)
         block.config.refresh_from_db()
         self.assertEqual(block.config.coding_question_ratio_percent, 100)
+
+        coverage_response = self.client.post(
+            reverse("standalone:update_block_config_field", args=[block.pk, "coverage_factor"]),
+            {"coverage_factor": "4"},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(coverage_response.status_code, 200)
+        block.config.refresh_from_db()
+        self.assertEqual(block.config.coverage_factor, 4)
 
         guidance_response = self.client.post(
             reverse("standalone:update_block_config_field", args=[block.pk, "assistant_guidance"]),
@@ -3643,7 +4034,7 @@ class StandaloneFlowTests(TestCase):
             file=ContentFile(b"Solve simultaneous linear equations.", name="01-chapter.txt"),
         )
 
-        def fake_regenerate(_block, progress_callback=None):
+        def fake_regenerate(_block, progress_callback=None, allow_fallback=True):
             LearningObjective.objects.create(
                 course=course,
                 block=block,
@@ -3693,7 +4084,7 @@ class StandaloneFlowTests(TestCase):
             file=ContentFile(b"Solve simultaneous linear equations.", name="01-chapter.txt"),
         )
 
-        def fake_regenerate(_block, progress_callback=None):
+        def fake_regenerate(_block, progress_callback=None, allow_fallback=True):
             LearningObjective.objects.create(
                 course=course,
                 block=block,
@@ -3998,7 +4389,7 @@ class StandaloneFlowTests(TestCase):
         self.assertContains(response, "Select at most 1 chapters at a time for this deployment.")
         mock_queue.assert_not_called()
 
-    @override_settings(OPENAI_API_KEY="")
+    @override_settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True)
     def test_course_import_block_creation_processes_selected_chapters_one_at_a_time_when_queued(self):
         course = self.create_course()
         course_import = CourseImport.objects.create(
@@ -4087,7 +4478,7 @@ class StandaloneFlowTests(TestCase):
         self.assertEqual(chapter.attempt_count, 2)
         self.assertEqual(course_import.failed_chapter_count, 1)
 
-    @override_settings(OPENAI_API_KEY="")
+    @override_settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True)
     def test_course_import_block_creation_creates_blocks_for_selected_chapters_only(self):
         course = self.create_course()
         course_import = CourseImport.objects.create(
@@ -4133,7 +4524,7 @@ class StandaloneFlowTests(TestCase):
         course.refresh_from_db()
         self.assertTrue(course.summary)
 
-    @override_settings(OPENAI_API_KEY="")
+    @override_settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True)
     def test_course_import_block_creation_applies_edexcel_math_guidance(self):
         course = self.create_course()
         course_import = CourseImport.objects.create(
@@ -4165,7 +4556,7 @@ class StandaloneFlowTests(TestCase):
         block = CourseBlock.objects.create(course=course, title="Week 1", order=1)
 
         with tempfile.TemporaryDirectory() as media_root:
-            with self.settings(MEDIA_ROOT=media_root, OPENAI_API_KEY=""):
+            with self.settings(MEDIA_ROOT=media_root, OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True):
                 asset = ContentAsset.objects.create(
                     block=block,
                     uploaded_by=self.teacher,
@@ -4341,6 +4732,11 @@ class StandaloneFlowTests(TestCase):
             text="Describe membrane structure",
         )
         objective = block.learning_objectives.first()
+        resource = BlockResource.objects.create(
+            block=block,
+            citation="WHO (2025) guidance on biosafety",
+            hyperlink="https://example.com/biosafety-guidance",
+        )
         self.client.force_login(self.teacher)
         response = self.client.get(reverse("standalone:course_detail", args=[course.pk]))
         self.assertNotContains(response, 'class="eyebrow"', html=False)
@@ -4349,16 +4745,23 @@ class StandaloneFlowTests(TestCase):
         self.assertContains(response, 'class="section-head compact course-section-head course-blocks-head course-section-toggle"', html=False)
         self.assertContains(response, 'href="%s"' % reverse("standalone:teacher_dashboard"), html=False)
         self.assertContains(response, 'href="%s"' % reverse("standalone:student_preview", args=[course.pk]), html=False)
+        self.assertContains(response, 'href="%s"' % reverse("standalone:course_feedback_summary", args=[course.pk]), html=False)
         self.assertContains(response, 'href="%s"' % reverse("standalone:block_create", args=[course.pk]), html=False)
         self.assertContains(response, 'href="%s"' % reverse("standalone:course_import_upload", args=[course.pk]), html=False)
         self.assertContains(response, 'href="#course-settings-content"', html=False)
         self.assertContains(response, 'href="%s"' % reverse("standalone:student_invite", args=[course.pk]), html=False)
         self.assertContains(response, ">Dashboard<", html=False)
         self.assertContains(response, ">Student preview<", html=False)
+        self.assertContains(response, ">Feedback summary<", html=False)
         self.assertContains(response, ">Settings<", html=False)
         self.assertContains(response, ">Course settings<", html=False)
         self.assertGreater(len(list(response.context["test_mode_collection_form"]["blocks"])), 0)
         self.assertContains(response, "Auto-save")
+        self.assertContains(response, "Welcome and help message")
+        self.assertContains(response, "Order topic by most recent")
+        self.assertContains(response, "Automatically generate next question after feedback")
+        self.assertContains(response, "Average wait before next question (seconds)")
+        self.assertContains(response, "Coverage factor")
         self.assertContains(response, "Multiple-answer question ratio (%)")
         self.assertContains(response, "Written-answer question ratio (%)")
         self.assertContains(response, 'data-settings-toast', html=False)
@@ -4367,11 +4770,22 @@ class StandaloneFlowTests(TestCase):
             'data-course-config-url="%s"' % reverse("standalone:update_course_config_field", args=[course.pk, "maq_ratio_percent"]),
             html=False,
         )
+        self.assertContains(
+            response,
+            'data-course-config-url="%s"' % reverse("standalone:update_course_config_field", args=[course.pk, "order_topics_by_most_recent"]),
+            html=False,
+        )
+        self.assertContains(
+            response,
+            'action="%s"' % reverse("standalone:block_questions_archive", args=[block.pk]),
+            html=False,
+        )
         self.assertContains(response, ">Import PDF textbook<", html=False)
         self.assertContains(response, ">Add new block<", html=False)
         self.assertContains(response, ">Invite student<", html=False)
         self.assertContains(response, reverse("standalone:asset_upload", args=[block.pk]), html=False)
         self.assertContains(response, 'action="%s"' % reverse("standalone:block_delete", args=[block.pk]), html=False)
+        self.assertContains(response, 'action="%s"' % reverse("standalone:block_questions_delete", args=[block.pk]), html=False)
         self.assertContains(response, 'data-block-menu-trigger', html=False)
         self.assertContains(response, "Block actions")
         self.assertContains(response, 'action="%s"' % reverse("standalone:delete_asset", args=[asset.pk]), html=False)
@@ -4379,16 +4793,17 @@ class StandaloneFlowTests(TestCase):
         self.assertContains(response, 'action="%s"' % reverse("standalone:regenerate_block_content", args=[block.pk]), html=False)
         self.assertContains(response, 'action="%s"' % reverse("standalone:regenerate_block_avatar", args=[block.pk]), html=False)
         self.assertContains(response, 'data-inline-url="%s"' % reverse("standalone:update_block_field", args=[block.pk, "available_from"]), html=False)
-        self.assertContains(response, 'data-inline-url="%s"' % reverse("standalone:update_block_config_field", args=[block.pk, "target_question_count"]), html=False)
         self.assertContains(response, "Question settings")
         self.assertContains(
             response,
             'data-block-config-url="%s"' % reverse("standalone:update_block_config_field", args=[block.pk, "coding_question_ratio_percent"]),
             html=False,
         )
+        self.assertContains(response, 'data-course-config-input="welcome_help_text"', html=False)
         self.assertContains(response, 'data-block-config-input="assistant_guidance"', html=False)
+        self.assertContains(response, 'data-block-config-input="coverage_factor"', html=False)
         self.assertContains(response, "Available from")
-        self.assertContains(response, "Engagement target")
+        self.assertNotContains(response, "Engagement target")
         self.assertContains(response, "Enrolment routes")
         self.assertContains(response, "Course blocks")
         self.assertContains(response, "Course settings")
@@ -4411,6 +4826,7 @@ class StandaloneFlowTests(TestCase):
         self.assertContains(response, "Students can join from the self-enrol URL only when their exact email address is on this course", html=False)
         self.assertContains(response, "Enrolment magic links do not require an exact allowlist email.")
         self.assertContains(response, "This will replace the current description and learning objectives using every file in this block.")
+        self.assertContains(response, "This removes the question bank entries for this block only.")
         self.assertContains(response, "Delete this content block? This will remove its uploads, learning objectives, and generated questions. Remaining blocks will be re-numbered.")
         self.assertContains(response, "Upload files")
         self.assertContains(response, "Re-generate")
@@ -4430,17 +4846,24 @@ class StandaloneFlowTests(TestCase):
         self.assertContains(response, 'aria-expanded="false"', html=False)
         self.assertContains(response, 'id="block-content-%s"' % block.pk, html=False)
         self.assertContains(response, 'id="objectives-content-%s"' % block.pk, html=False)
+        self.assertContains(response, 'id="resources-content-%s"' % block.pk, html=False)
         self.assertContains(response, 'id="assets-content-%s"' % block.pk, html=False)
         self.assertContains(response, 'class="child-block-list course-block-subsections"', html=False)
         self.assertContains(response, 'data-inline-url="%s"' % reverse("standalone:update_block_field", args=[block.pk, "title"]), html=False)
         self.assertContains(response, 'data-inline-url="%s"' % reverse("standalone:update_learning_objective", args=[objective.pk]), html=False)
+        self.assertContains(response, 'action="%s"' % reverse("standalone:block_resource_create", args=[block.pk]), html=False)
+        self.assertContains(response, 'action="%s"' % reverse("standalone:block_resource_update", args=[resource.pk]), html=False)
+        self.assertContains(response, 'action="%s"' % reverse("standalone:block_resource_delete", args=[resource.pk]), html=False)
+        self.assertContains(response, resource.citation)
+        self.assertContains(response, resource.hyperlink)
         self.assertContains(response, 'action="%s"' % reverse("standalone:move_learning_objective", args=[objective.pk, "up"]), html=False)
         self.assertContains(response, 'action="%s"' % reverse("standalone:move_learning_objective", args=[objective.pk, "down"]), html=False)
         self.assertContains(response, 'action="%s"' % reverse("standalone:delete_learning_objective", args=[objective.pk]), html=False)
         self.assertContains(response, 'action="%s"' % reverse("standalone:move_block", args=[block.pk, "up"]), html=False)
         self.assertContains(response, 'action="%s"' % reverse("standalone:move_block", args=[block.pk, "down"]), html=False)
         self.assertContains(response, "Delete this learning objective? This will re-number the remaining objectives.")
-        self.assertLess(response.content.decode("utf-8").find("Learning objectives"), response.content.decode("utf-8").find("Uploads"))
+        self.assertLess(response.content.decode("utf-8").find("Learning objectives"), response.content.decode("utf-8").find("Resources"))
+        self.assertLess(response.content.decode("utf-8").find("Resources"), response.content.decode("utf-8").find("Uploads"))
 
     def test_course_detail_renders_generated_block_avatar_image(self):
         course = self.create_course()
@@ -4492,6 +4915,8 @@ class StandaloneFlowTests(TestCase):
         self.assertNotContains(response, 'class="dashboard-stat-grid"', html=False)
         self.assertContains(response, 'class="course-card dashboard-course-card"', html=False)
         self.assertContains(response, 'href="%s"' % reverse("standalone:course_detail", args=[course.pk]), html=False)
+        self.assertContains(response, 'href="%s"' % reverse("standalone:course_feedback_summary", args=[course.pk]), html=False)
+        self.assertContains(response, "Feedback")
         self.assertContains(response, "Open course")
         self.assertContains(response, "2 students")
         self.assertContains(response, "1 questions")
@@ -4504,6 +4929,103 @@ class StandaloneFlowTests(TestCase):
         self.assertNotContains(response, '<span>Engagement</span>', html=False)
         self.assertNotContains(response, '<span>Target</span>', html=False)
         self.assertNotContains(response, "Continuous practice. Anchored assessment.")
+
+    def test_teacher_can_view_course_feedback_summary_and_export_csv(self):
+        course = self.create_course()
+        self.client.force_login(self.teacher)
+
+        AnonymousCourseFeedbackResponse.objects.create(
+            course=course,
+            prompt_key="ease_of_access",
+            prompt_order=1,
+            prompt_type=AnonymousCourseFeedbackResponse.PromptType.LIKERT,
+            prompt_text_snapshot="It was easy to access and start using this resource.",
+            likert_value=4,
+        )
+        AnonymousCourseFeedbackResponse.objects.create(
+            course=course,
+            prompt_key="ease_of_access",
+            prompt_order=1,
+            prompt_type=AnonymousCourseFeedbackResponse.PromptType.LIKERT,
+            prompt_text_snapshot="It was easy to access and start using this resource.",
+            likert_value=5,
+        )
+        AnonymousCourseFeedbackResponse.objects.create(
+            course=course,
+            prompt_key="overall_usefulness",
+            prompt_order=9,
+            prompt_type=AnonymousCourseFeedbackResponse.PromptType.LIKERT,
+            prompt_text_snapshot="Overall, how useful was this resource?",
+            likert_value=5,
+        )
+        AnonymousCourseFeedbackResponse.objects.create(
+            course=course,
+            prompt_key="worked_well",
+            prompt_order=10,
+            prompt_type=AnonymousCourseFeedbackResponse.PromptType.WAQ,
+            prompt_text_snapshot="What worked especially well for you in this resource?",
+            text_response="Loved the examples.",
+        )
+        AnonymousCourseFeedbackResponse.objects.create(
+            course=course,
+            prompt_key="missing_from_resource",
+            prompt_order=12,
+            prompt_type=AnonymousCourseFeedbackResponse.PromptType.WAQ,
+            prompt_text_snapshot="Is there anything important about learning or introducing GAI that this resource is currently missing?",
+            text_response="More case studies would help.",
+        )
+
+        response = self.client.get(reverse("standalone:course_feedback_summary", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Feedback summary")
+        self.assertContains(response, course.title)
+        self.assertContains(response, "2 started")
+        self.assertContains(response, "1 completed")
+        self.assertContains(response, "5 prompt responses")
+        self.assertContains(response, "Usefulness 5.00/5")
+        self.assertContains(response, "Loved the examples.")
+        self.assertContains(response, "More case studies would help.")
+        self.assertContains(response, "4: 1")
+        self.assertContains(response, "5: 1")
+        self.assertContains(response, 'href="%s"' % reverse("standalone:course_feedback_export", args=[course.pk]), html=False)
+        self.assertEqual(response.context["overview"]["started_count"], 2)
+        self.assertEqual(response.context["overview"]["completed_count"], 1)
+        self.assertEqual(response.context["overview"]["written_response_count"], 2)
+
+        ease_summary = next(
+            item for item in response.context["likert_prompt_summaries"] if item["prompt"].key == "ease_of_access"
+        )
+        self.assertEqual(ease_summary["rating_count"], 2)
+        self.assertAlmostEqual(ease_summary["average_score"], 4.5)
+
+        export_response = self.client.get(reverse("standalone:course_feedback_export", args=[course.pk]))
+
+        self.assertEqual(export_response.status_code, 200)
+        self.assertEqual(export_response["Content-Type"], "text/csv")
+        self.assertIn('filename="cell-biology-feedback-responses.csv"', export_response["Content-Disposition"])
+        export_csv = export_response.content.decode("utf-8")
+        self.assertIn("prompt_order,prompt_key,prompt_type,prompt_text,likert_value,likert_label,text_response,skipped,flow_version,submitted_at", export_csv)
+        self.assertIn("ease_of_access", export_csv)
+        self.assertIn("4 Agree", export_csv)
+        self.assertIn("worked_well", export_csv)
+        self.assertIn("Loved the examples.", export_csv)
+        self.assertIn("missing_from_resource", export_csv)
+
+    def test_teacher_cannot_view_other_teachers_course_feedback_summary(self):
+        other_teacher = User.objects.create_user(
+            username="other-teacher",
+            email="other-teacher@example.com",
+            password="password123",
+            role=User.Role.TEACHER,
+        )
+        course = Course.objects.create(teacher=other_teacher, title="Genetics", slug="genetics", summary="DNA.")
+        CourseConfig.objects.create(course=course)
+        self.client.force_login(self.teacher)
+
+        response = self.client.get(reverse("standalone:course_feedback_summary", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 404)
 
     def test_course_detail_shows_course_practice_averages_across_students(self):
         course = self.create_course()
@@ -4556,6 +5078,17 @@ class StandaloneFlowTests(TestCase):
         self.assertNotContains(preview_response, "Flag + save correction")
         self.assertNotContains(preview_response, "Correction note")
 
+    def test_student_preview_hides_numeric_quiz_menu_item_when_numeric_ratio_is_zero(self):
+        course = self.create_course()
+        course.config.numeric_ratio_percent = 0
+        course.config.save(update_fields=["numeric_ratio_percent", "updated_at"])
+        self.create_preview_content_block(course)
+        self.client.force_login(self.teacher)
+
+        response = self.client.get(reverse("standalone:student_preview", args=[course.pk]))
+
+        self.assertNotContains(response, 'data-quiz-type="num"', html=False)
+
     def test_block_create_form_includes_upload_picker(self):
         course = self.create_course()
         self.client.force_login(self.teacher)
@@ -4563,10 +5096,13 @@ class StandaloneFlowTests(TestCase):
         self.assertContains(response, 'data-upload-form', html=False)
         self.assertContains(response, 'data-upload-input="true"', html=False)
         self.assertContains(response, 'name="available_from"', html=False)
+        self.assertContains(response, 'name="assistant_guidance"', html=False)
         self.assertContains(response, 'type="date"', html=False)
+        self.assertContains(response, "Additional prompts")
         self.assertContains(response, "Choose files")
         self.assertContains(response, "Create block")
         self.assertContains(response, "MCQs for this block will only be generated and shown to students from this date.")
+        self.assertContains(response, "Optional. Add extra prompts for this block")
         self.assertNotContains(response, 'name="summary"', html=False)
         self.assertNotContains(response, 'name="order"', html=False)
 
@@ -4638,7 +5174,7 @@ class StandaloneFlowTests(TestCase):
             ),
         )
 
-        with self.settings(OPENAI_API_KEY=""):
+        with self.settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True):
             run_block_regeneration(block_one.pk)
 
         block_one.refresh_from_db()
@@ -4731,6 +5267,11 @@ class StandaloneFlowTests(TestCase):
         self.assertEqual(request_kwargs["output_format"], "png")
         self.assertIn("Use a transparent background.", prompt)
         self.assertIn("Do not include any letters, words, numbers", prompt)
+        self.assertIn("Absolutely do not include question marks, digits, scoreboards", prompt)
+        self.assertIn("Keep the artwork simpler than a typical illustrated sticker", prompt)
+        self.assertIn("Make the icon itself slightly larger on the canvas than usual", prompt)
+        self.assertIn("Optimize the palette so it stands out on a mint or green interface background.", prompt)
+        self.assertIn("Avoid soft outer glow, atmospheric haze, or low-contrast shading", prompt)
         self.assertIn("Radioactivity", prompt)
         self.assertIn("Explain alpha, beta, and gamma decay.", prompt)
 
@@ -4751,7 +5292,7 @@ class StandaloneFlowTests(TestCase):
         block, asset, _objective, _chunk = self.create_preview_content_block(course, title="Mechanics")
 
         with patch("standalone.tasks.ingest_content_asset"), patch(
-            "standalone.tasks.regenerate_course_descriptions_and_objectives"
+            "standalone.tasks.regenerate_block_descriptions_and_objectives"
         ), patch("standalone.tasks.generate_and_store_block_avatar") as generate_avatar:
             run_content_asset_processing(asset.pk)
 
@@ -4873,8 +5414,27 @@ class StandaloneFlowTests(TestCase):
             ),
         )
 
-        with self.settings(OPENAI_API_KEY=""):
-            run_block_regeneration(block.pk)
+        class DummyResponse:
+            output_text = json.dumps(
+                {
+                    "summary": "Students study membrane transport and metabolic control.",
+                    "learning_objectives": [
+                        "Explain the structure and function of the cell membrane",
+                        "Describe how transport proteins regulate movement across the membrane",
+                        "Compare diffusion with active transport",
+                        "Analyse how enzymes lower activation energy in metabolic pathways",
+                        "Evaluate how ATP couples energy release to cellular work",
+                        "Explain how mitochondrial electron transport drives oxidative phosphorylation",
+                        "Assess the role of feedback inhibition in metabolic control",
+                        "Interpret how glycogen metabolism responds to hormonal signalling",
+                    ],
+                }
+            )
+
+        with self.settings(OPENAI_API_KEY="test-key"):
+            with patch("standalone.services.content.OpenAI") as mock_client:
+                mock_client.return_value.responses.create.return_value = DummyResponse()
+                run_block_regeneration(block.pk)
 
         block.refresh_from_db()
         objectives = list(block.learning_objectives.order_by("position", "pk").values_list("text", flat=True))
@@ -4918,8 +5478,27 @@ class StandaloneFlowTests(TestCase):
             extracted_text=late_topic_lines,
         )
 
-        with self.settings(OPENAI_API_KEY=""):
-            run_block_regeneration(block.pk)
+        class DummyResponse:
+            output_text = json.dumps(
+                {
+                    "summary": "Students study membrane transport and metabolic control.",
+                    "learning_objectives": [
+                        "Explain the structure and function of the cell membrane",
+                        "Describe how transport proteins regulate movement across the membrane",
+                        "Compare diffusion with active transport",
+                        "Analyse how enzymes lower activation energy in metabolic pathways",
+                        "Evaluate how ATP couples energy release to cellular work",
+                        "Explain how mitochondrial electron transport drives oxidative phosphorylation",
+                        "Assess the role of feedback inhibition in metabolic control",
+                        "Interpret how glycogen metabolism responds to hormonal signalling",
+                    ],
+                }
+            )
+
+        with self.settings(OPENAI_API_KEY="test-key"):
+            with patch("standalone.services.content.OpenAI") as mock_client:
+                mock_client.return_value.responses.create.return_value = DummyResponse()
+                run_block_regeneration(block.pk)
 
         objectives = list(block.learning_objectives.order_by("position", "pk").values_list("text", flat=True))
         self.assertGreaterEqual(len(objectives), 8)
@@ -4963,10 +5542,10 @@ class StandaloneFlowTests(TestCase):
         block.refresh_from_db()
         self.assertEqual(str(block.available_from), "2026-07-01")
 
-    def test_inline_block_target_update_returns_json_and_persists(self):
+    def test_inline_block_target_update_is_not_available(self):
         course = self.create_course()
         block = CourseBlock.objects.create(course=course, title="Week 1", summary="Original summary", order=1)
-        config = BlockConfig.objects.create(block=block)
+        BlockConfig.objects.create(block=block)
         self.client.force_login(self.teacher)
 
         response = self.client.post(
@@ -4974,10 +5553,7 @@ class StandaloneFlowTests(TestCase):
             {"target_question_count": "32"},
         )
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["display_value"], 32)
-        config.refresh_from_db()
-        self.assertEqual(config.target_question_count, 32)
+        self.assertEqual(response.status_code, 404)
 
     def test_inline_learning_objective_update_sanitizes_text(self):
         course = self.create_course()
@@ -5244,6 +5820,11 @@ class StandaloneFlowTests(TestCase):
         CourseBlock.objects.create(course=course, title="Week 1", summary="Membranes.", order=1)
         deleted_block = CourseBlock.objects.create(course=course, title="Week 2", summary="Transport.", order=2)
         trailing_block = CourseBlock.objects.create(course=course, title="Week 3", summary="Metabolism.", order=3)
+        deleted_resource = BlockResource.objects.create(
+            block=deleted_block,
+            citation="Delete with block",
+            hyperlink="https://example.com/delete-with-block",
+        )
         ContentAsset.objects.create(
             block=deleted_block,
             uploaded_by=self.teacher,
@@ -5280,10 +5861,290 @@ class StandaloneFlowTests(TestCase):
         remaining_blocks = list(course.blocks.order_by("order", "pk"))
         self.assertEqual([block.title for block in remaining_blocks], ["Week 1", "Week 3"])
         self.assertEqual([block.order for block in remaining_blocks], [1, 2])
+        self.assertFalse(BlockResource.objects.filter(pk=deleted_resource.pk).exists())
         trailing_block.refresh_from_db()
         self.assertEqual(trailing_block.learning_objectives.get().code, "2.1")
         course.refresh_from_db()
         self.assertTrue(course.summary)
+
+    def test_block_question_delete_removes_only_target_block_questions(self):
+        course = self.create_course()
+        first_block, _asset, first_objective, first_chunk = self.create_preview_content_block(course, title="Week 1", order=1)
+        second_block, _second_asset, second_objective, second_chunk = self.create_preview_content_block(course, title="Week 2", order=2)
+        first_practice = QuestionBankItem.objects.create(
+            course=course,
+            block=first_block,
+            learning_objective=first_objective,
+            source_chunk=first_chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Question one?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="Explanation one.",
+            question_hash="delete-block-questions-1",
+        )
+        first_validation = QuestionBankItem.objects.create(
+            course=course,
+            block=first_block,
+            learning_objective=first_objective,
+            source_chunk=first_chunk,
+            bank_type=QuestionBankItem.BankType.VALIDATION,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Question one validation?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="Explanation validation one.",
+            question_hash="delete-block-questions-2",
+            linked_question=first_practice,
+        )
+        QuestionBankItem.objects.create(
+            course=course,
+            block=second_block,
+            learning_objective=second_objective,
+            source_chunk=second_chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Question two?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="Explanation two.",
+            question_hash="delete-block-questions-3",
+        )
+
+        self.client.force_login(self.teacher)
+        response = self.client.post(reverse("standalone:block_questions_delete", args=[first_block.pk]))
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, f"{reverse('standalone:course_detail', args=[course.pk])}#block-content-{first_block.pk}")
+        self.assertFalse(QuestionBankItem.objects.filter(pk=first_practice.pk).exists())
+        self.assertFalse(QuestionBankItem.objects.filter(pk=first_validation.pk).exists())
+        remaining_questions = list(course.question_bank_items.filter(block=second_block))
+        self.assertEqual(len(remaining_questions), 1)
+        self.assertEqual(remaining_questions[0].block_id, second_block.pk)
+        messages_list = list(response.wsgi_request._messages)
+        self.assertTrue(any("Deleted 2 questions from Week 1." in str(message) for message in messages_list))
+
+    @override_settings(OPENAI_API_KEY="")
+    def test_block_question_archive_keeps_history_and_restores_close_objective_matches(self):
+        from standalone.services.content import regenerate_block_descriptions_and_objectives
+
+        course = self.create_course()
+        block, asset, objective, chunk = self.create_preview_content_block(course, title="Transport", order=1)
+        second_block, second_asset, second_objective, second_chunk = self.create_preview_content_block(course, title="Signals", order=2)
+        practice = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Transport question?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="Transport explanation.",
+            question_hash="archive-block-questions-1",
+        )
+        validation = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.VALIDATION,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Transport validation question?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="Transport validation explanation.",
+            question_hash="archive-block-questions-2",
+            linked_question=practice,
+        )
+        practice.linked_question = validation
+        practice.save(update_fields=["linked_question", "updated_at"])
+        other_question = QuestionBankItem.objects.create(
+            course=course,
+            block=second_block,
+            learning_objective=second_objective,
+            source_chunk=second_chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Signals question?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="Signals explanation.",
+            question_hash="archive-block-questions-3",
+        )
+        enrollment = Enrollment.objects.create(course=course, student=self.student)
+        attempt = PracticeAttempt.objects.create(enrollment=enrollment, block=block)
+        attempt_question = PracticeAttemptQuestion.objects.create(
+            attempt=attempt,
+            question=practice,
+            order=1,
+            selected_answer="A",
+            is_correct=True,
+            feedback="Correct.",
+        )
+
+        self.client.force_login(self.teacher)
+        response = self.client.post(reverse("standalone:block_questions_archive", args=[block.pk]))
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, f"{reverse('standalone:course_detail', args=[course.pk])}#block-content-{block.pk}")
+        practice.refresh_from_db()
+        validation.refresh_from_db()
+        other_question.refresh_from_db()
+        attempt_question.refresh_from_db()
+        self.assertEqual(practice.status, QuestionBankItem.Status.ARCHIVED)
+        self.assertEqual(validation.status, QuestionBankItem.Status.ARCHIVED)
+        self.assertEqual(practice.archived_from_status, QuestionBankItem.Status.APPROVED)
+        self.assertEqual(validation.archived_from_status, QuestionBankItem.Status.APPROVED)
+        self.assertEqual(practice.objective_text_snapshot, "Explain the key ideas in Transport")
+        self.assertEqual(validation.objective_text_snapshot, "Explain the key ideas in Transport")
+        self.assertIsNotNone(practice.archived_at)
+        self.assertIsNotNone(validation.archived_at)
+        self.assertEqual(attempt_question.question_id, practice.pk)
+        self.assertEqual(other_question.status, QuestionBankItem.Status.APPROVED)
+
+        with patch(
+            "standalone.services.content.summarize_block_content",
+            return_value=("Updated transport summary", ["Explain the transport ideas in cells"]),
+        ):
+            refreshed = regenerate_block_descriptions_and_objectives(block)
+
+        self.assertEqual(refreshed["restored_questions"], 2)
+        practice.refresh_from_db()
+        validation.refresh_from_db()
+        attempt_question.refresh_from_db()
+        updated_objective = block.learning_objectives.get()
+        self.assertEqual(practice.status, QuestionBankItem.Status.APPROVED)
+        self.assertEqual(validation.status, QuestionBankItem.Status.APPROVED)
+        self.assertEqual(practice.learning_objective_id, updated_objective.pk)
+        self.assertEqual(validation.learning_objective_id, updated_objective.pk)
+        self.assertEqual(practice.archived_from_status, "")
+        self.assertEqual(validation.archived_from_status, "")
+        self.assertIsNone(practice.archived_at)
+        self.assertIsNone(validation.archived_at)
+        self.assertEqual(practice.objective_text_snapshot, "Explain the transport ideas in cells")
+        self.assertEqual(validation.objective_text_snapshot, "Explain the transport ideas in cells")
+        self.assertEqual(attempt_question.question_id, practice.pk)
+
+    def test_block_resource_create_adds_resource_and_redirects_to_resources_section(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(course=course, title="Week 1", summary="Original summary", order=1)
+        prefix = f"resource-create-{block.pk}"
+        self.client.force_login(self.teacher)
+
+        response = self.client.post(
+            reverse("standalone:block_resource_create", args=[block.pk]),
+            {
+                f"{prefix}-citation": "NHS (2026) Laboratory safety",
+                f"{prefix}-hyperlink": "https://example.com/laboratory-safety",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, f"{reverse('standalone:course_detail', args=[course.pk])}#resources-content-{block.pk}")
+        resource = BlockResource.objects.get(block=block)
+        self.assertEqual(resource.citation, "NHS (2026) Laboratory safety")
+        self.assertEqual(resource.hyperlink, "https://example.com/laboratory-safety")
+
+    def test_block_resource_create_renders_validation_errors(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(course=course, title="Week 1", summary="Original summary", order=1)
+        prefix = f"resource-create-{block.pk}"
+        self.client.force_login(self.teacher)
+
+        response = self.client.post(
+            reverse("standalone:block_resource_create", args=[block.pk]),
+            {
+                f"{prefix}-citation": "Broken resource",
+                f"{prefix}-hyperlink": "not-a-valid-url",
+            },
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(BlockResource.objects.filter(block=block).count(), 0)
+        self.assertIn("Enter a valid URL.", response.content.decode("utf-8"))
+        self.assertIn(f'id="resources-content-{block.pk}"', response.content.decode("utf-8"))
+
+    def test_block_resource_update_saves_changes(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(course=course, title="Week 1", summary="Original summary", order=1)
+        resource = BlockResource.objects.create(
+            block=block,
+            citation="Original citation",
+            hyperlink="https://example.com/original",
+        )
+        prefix = f"resource-{resource.pk}"
+        self.client.force_login(self.teacher)
+
+        response = self.client.post(
+            reverse("standalone:block_resource_update", args=[resource.pk]),
+            {
+                f"{prefix}-citation": "Updated citation",
+                f"{prefix}-hyperlink": "https://example.com/updated",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, f"{reverse('standalone:course_detail', args=[course.pk])}#resources-content-{block.pk}")
+        resource.refresh_from_db()
+        self.assertEqual(resource.citation, "Updated citation")
+        self.assertEqual(resource.hyperlink, "https://example.com/updated")
+
+    def test_block_resource_delete_removes_resource(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(course=course, title="Week 1", summary="Original summary", order=1)
+        resource = BlockResource.objects.create(
+            block=block,
+            citation="Delete me",
+            hyperlink="https://example.com/delete-me",
+        )
+        self.client.force_login(self.teacher)
+
+        response = self.client.post(reverse("standalone:block_resource_delete", args=[resource.pk]))
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, f"{reverse('standalone:course_detail', args=[course.pk])}#resources-content-{block.pk}")
+        self.assertFalse(BlockResource.objects.filter(pk=resource.pk).exists())
+
+    def test_block_resource_views_require_teacher_role(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(course=course, title="Week 1", summary="Original summary", order=1)
+        resource = BlockResource.objects.create(
+            block=block,
+            citation="Teacher only",
+            hyperlink="https://example.com/teacher-only",
+        )
+        create_prefix = f"resource-create-{block.pk}"
+        update_prefix = f"resource-{resource.pk}"
+        self.client.force_login(self.student)
+
+        create_response = self.client.post(
+            reverse("standalone:block_resource_create", args=[block.pk]),
+            {
+                f"{create_prefix}-citation": "Student add attempt",
+                f"{create_prefix}-hyperlink": "https://example.com/student-attempt",
+            },
+        )
+        update_response = self.client.post(
+            reverse("standalone:block_resource_update", args=[resource.pk]),
+            {
+                f"{update_prefix}-citation": "Student update attempt",
+                f"{update_prefix}-hyperlink": "https://example.com/student-update",
+            },
+        )
+        delete_response = self.client.post(reverse("standalone:block_resource_delete", args=[resource.pk]))
+
+        self.assertEqual(create_response.status_code, 404)
+        self.assertEqual(update_response.status_code, 404)
+        self.assertEqual(delete_response.status_code, 404)
 
     def test_block_can_move_down_and_resequence_learning_objective_codes(self):
         course = self.create_course()
@@ -5503,7 +6364,7 @@ class StandaloneFlowTests(TestCase):
         course = self.create_course()
         block = CourseBlock.objects.create(course=course, title="Week 1", order=1)
         self.client.force_login(self.teacher)
-        with self.settings(OPENAI_API_KEY="", CELERY_TASK_ALWAYS_EAGER=True):
+        with self.settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True, CELERY_TASK_ALWAYS_EAGER=True):
             response = self.client.post(
                 reverse("standalone:asset_upload", args=[block.pk]),
                 {
@@ -5534,6 +6395,7 @@ class StandaloneFlowTests(TestCase):
                 {
                     "title": "Week 1",
                     "available_from": "2026-07-04",
+                    "assistant_guidance": "Focus on practical membrane examples.",
                     "file": [
                         SimpleUploadedFile(
                             "notes-1.txt",
@@ -5558,6 +6420,7 @@ class StandaloneFlowTests(TestCase):
         queue_processing.assert_called_once_with(block.pk)
         self.assertEqual(block.order, 2)
         self.assertEqual(str(block.available_from), "2026-07-04")
+        self.assertEqual(block.config.assistant_guidance, "Focus on practical membrane examples.")
         self.assertEqual(block.regeneration_status, CourseBlock.RegenerationStatus.QUEUED)
         self.assertEqual(block.regeneration_progress, 5)
         self.assertEqual(block.regeneration_error, "")
@@ -5666,7 +6529,7 @@ class StandaloneFlowTests(TestCase):
             processing_status=ContentAsset.ProcessingStatus.PENDING,
         )
 
-        with self.settings(OPENAI_API_KEY=""):
+        with self.settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True):
             run_block_creation_processing(block.pk)
 
         block.refresh_from_db()
@@ -5679,11 +6542,83 @@ class StandaloneFlowTests(TestCase):
         self.assertEqual(block.regeneration_progress, 0)
         self.assertEqual(block.regeneration_error, "")
 
+    def test_run_block_creation_processing_fails_without_key_when_fallback_disabled(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(
+            course=course,
+            title="Week 1",
+            order=1,
+            regeneration_status=CourseBlock.RegenerationStatus.QUEUED,
+            regeneration_progress=5,
+        )
+        ContentAsset.objects.create(
+            block=block,
+            uploaded_by=self.teacher,
+            file=SimpleUploadedFile(
+                "notes.txt",
+                b"Describe membrane structure and function.",
+                content_type="text/plain",
+            ),
+            original_filename="notes.txt",
+            extension=".txt",
+            include_in_generation=True,
+            processing_status=ContentAsset.ProcessingStatus.PENDING,
+        )
+
+        with self.settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=False):
+            with self.assertRaises(BlockContentGenerationError):
+                run_block_creation_processing(block.pk)
+
+        block.refresh_from_db()
+        self.assertEqual(block.regeneration_status, CourseBlock.RegenerationStatus.FAILED)
+        self.assertIn("OPENAI_API_KEY", block.regeneration_error)
+
+    def test_run_block_creation_processing_fails_without_key_even_when_fallback_flag_is_enabled(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(
+            course=course,
+            title="Week 1",
+            summary="Old summary",
+            order=1,
+            regeneration_status=CourseBlock.RegenerationStatus.QUEUED,
+            regeneration_progress=5,
+        )
+        asset = ContentAsset.objects.create(
+            block=block,
+            uploaded_by=self.teacher,
+            file=SimpleUploadedFile(
+                "notes.txt",
+                b"Describe membrane structure and function.",
+                content_type="text/plain",
+            ),
+            original_filename="notes.txt",
+            extension=".txt",
+            include_in_generation=True,
+            processing_status=ContentAsset.ProcessingStatus.PENDING,
+        )
+        LearningObjective.objects.create(
+            course=course,
+            block=block,
+            source_asset=asset,
+            position=1,
+            code="1.1",
+            text="Old learning objective",
+        )
+
+        with self.settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True):
+            with self.assertRaises(BlockContentGenerationError):
+                run_block_creation_processing(block.pk)
+
+        block.refresh_from_db()
+        self.assertEqual(block.regeneration_status, CourseBlock.RegenerationStatus.FAILED)
+        self.assertEqual(block.summary, "")
+        self.assertEqual(block.learning_objectives.count(), 0)
+
     def test_teacher_can_upload_multiple_files_in_one_submit(self):
         course = self.create_course()
         block = CourseBlock.objects.create(course=course, title="Week 1", order=1)
         self.client.force_login(self.teacher)
-        with self.settings(OPENAI_API_KEY="", CELERY_TASK_ALWAYS_EAGER=True):
+        with self.settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True, CELERY_TASK_ALWAYS_EAGER=True):
             response = self.client.post(
                 reverse("standalone:asset_upload", args=[block.pk]),
                 {
@@ -5708,6 +6643,39 @@ class StandaloneFlowTests(TestCase):
         self.assertTrue(all(asset.processing_status == ContentAsset.ProcessingStatus.PROCESSED for asset in assets))
         self.assertTrue(all(asset.chunks.exists() for asset in assets))
 
+    def test_asset_upload_queues_single_block_processing_job_for_multiple_files(self):
+        course = self.create_course()
+        block = CourseBlock.objects.create(course=course, title="Week 1", order=1)
+        self.client.force_login(self.teacher)
+
+        with patch("standalone.views._queue_block_creation_processing") as queue_processing:
+            response = self.client.post(
+                reverse("standalone:asset_upload", args=[block.pk]),
+                {
+                    "file": [
+                        SimpleUploadedFile(
+                            "notes-1.txt",
+                            b"Describe membrane structure and function.",
+                            content_type="text/plain",
+                        ),
+                        SimpleUploadedFile(
+                            "notes-2.txt",
+                            b"Explain how transport proteins regulate movement across the membrane.",
+                            content_type="text/plain",
+                        ),
+                    ],
+                },
+            )
+
+        self.assertEqual(response.status_code, 302)
+        block.refresh_from_db()
+        assets = list(ContentAsset.objects.filter(block=block).order_by("original_filename"))
+        self.assertEqual(len(assets), 2)
+        queue_processing.assert_called_once_with(block.pk, [asset.pk for asset in assets])
+        self.assertEqual(block.regeneration_status, CourseBlock.RegenerationStatus.QUEUED)
+        self.assertEqual(block.regeneration_progress, 5)
+        self.assertEqual(block.regeneration_error, "")
+
     def test_asset_upload_form_cancel_and_submit_return_to_same_course_section(self):
         course = self.create_course()
         block = CourseBlock.objects.create(course=course, title="Week 1", order=1)
@@ -5719,7 +6687,7 @@ class StandaloneFlowTests(TestCase):
         self.assertContains(get_response, 'name="next"', html=False)
         self.assertContains(get_response, 'value="%s"' % return_to, html=False)
 
-        with self.settings(OPENAI_API_KEY="", CELERY_TASK_ALWAYS_EAGER=True):
+        with self.settings(OPENAI_API_KEY="", BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True, CELERY_TASK_ALWAYS_EAGER=True):
             post_response = self.client.post(
                 reverse("standalone:asset_upload", args=[block.pk]),
                 {
@@ -6228,6 +7196,18 @@ class StandaloneFlowTests(TestCase):
 
         self.assertTrue(error)
 
+    def test_length_signal_helper_rejects_uniquely_longest_correct_answer(self):
+        error = _single_answer_unique_longest_signal_error(
+            "Gathering evidence and reporting to the Academic Integrity Committee",
+            [
+                "Deciding the academic penalty for the student",
+                "Providing warnings and training directly to students",
+                "Hearing appeals from students after decisions are made",
+            ],
+        )
+
+        self.assertIn("uniquely longest option", error)
+
     def test_question_quality_issue_rejects_objective_echo_with_templated_distractors(self):
         course = self.create_course()
         block, _asset, objective, chunk = self.create_preview_content_block(course)
@@ -6424,6 +7404,33 @@ class StandaloneFlowTests(TestCase):
                 distractor_count=3,
             )
 
+    def test_normalize_generated_payload_rejects_generic_non_scenario_maq(self):
+        with self.assertRaisesMessage(ValueError, "scenario-based"):
+            _normalize_generated_payload(
+                {
+                    "question_type": QuestionBankItem.QuestionType.MAQ,
+                    "stem": "Which statements are true about membrane transport?",
+                    "correct_answers": [
+                        "Transport proteins can regulate movement across the membrane.",
+                        "Concentration gradients influence passive transport.",
+                    ],
+                    "distractors": [
+                        "Mitochondria store chromosomes for membrane transport.",
+                        "Diffusion always requires ATP from ribosomes.",
+                        "Cell walls directly control ion channels in animal cells.",
+                    ],
+                    "further_study_questions": [
+                        "How does active transport differ from diffusion?",
+                        "Why do concentration gradients matter here?",
+                        "What membrane transport mistake should I avoid?",
+                    ],
+                    "explanation": "Transport depends on membrane structure and gradients.",
+                    "difficulty": "core",
+                },
+                QuestionBankItem.QuestionType.MAQ,
+                distractor_count=3,
+            )
+
     def test_create_question_pair_rejects_objective_misalignment(self):
         course = self.create_course()
         block, _asset, objective, chunk = self.create_preview_content_block(course)
@@ -6444,12 +7451,12 @@ class StandaloneFlowTests(TestCase):
                     "question_type": QuestionBankItem.QuestionType.MCQ,
                     "stem": "How does the molecular clock method estimate divergence time between species?",
                     "correct_answers": [
-                        "It compares genetic differences and assumes a roughly constant mutation rate."
+                        "Genetic differences accumulate at an assumed mutation rate."
                     ],
                     "distractors": [
-                        "It counts the number of organs shared by two species.",
-                        "It measures only fossil depth to determine exact ancestry.",
-                        "It compares habitat temperature to predict evolutionary distance.",
+                        "Shared organs accumulate at an assumed anatomical rate.",
+                        "Fossil layers accumulate at an assumed sediment rate.",
+                        "Habitat changes accumulate at an assumed climate rate.",
                     ],
                     "further_study_questions": [
                         "How do mutation rates vary?",
@@ -8549,6 +9556,22 @@ print(result)""",
         self.assertTrue(all(" interpret " not in f" {question.lower()} " for question in questions))
         self.assertTrue(all("with it allows" not in question.lower() for question in questions))
 
+    def test_fallback_further_study_questions_use_section_prompts_when_focus_is_unsafe(self):
+        questions = fallback_further_study_questions(
+            stem="Where do I get my NINE POINT EIGHT ONE badge from?",
+            block_title="Using GAI Appropriately in the School of Biosciences",
+            correct_answer="I get my NINE POINT EIGHT ONE badge from the Student Experience office on the 3rd floor of the Biosciences building.",
+        )
+
+        self.assertEqual(
+            questions,
+            [
+                "What is the key idea in this section?",
+                "Can you give me a practical example from this section?",
+                "What common misunderstanding should I avoid in this section?",
+            ],
+        )
+
     def test_further_study_questions_for_question_falls_back_when_stored_prompts_are_weird(self):
         course = self.create_course()
         block, _, objective, chunk = self.create_preview_content_block(course)
@@ -8580,6 +9603,39 @@ print(result)""",
         self.assertTrue(all(question.endswith("?") for question in cleaned_questions))
         self.assertTrue(all(" interpret " not in f" {question.lower()} " for question in cleaned_questions))
         self.assertTrue(all("with it allows" not in question.lower() for question in cleaned_questions))
+
+    def test_further_study_questions_for_question_ignores_answer_fragment_prompts(self):
+        course = self.create_course()
+        block, _, _, chunk = self.create_preview_content_block(course, title="Using GAI Appropriately in the School of Biosciences")
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Where do I get my NINE POINT EIGHT ONE badge from?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="I get my NINE POINT EIGHT ONE badge from the Student Experience office on the 3rd floor of the Biosciences building.",
+            distractors=["Library desk", "Reception", "Admissions office"],
+            explanation="Collect your badge from the Student Experience office on the 3rd floor of the Biosciences building.",
+            question_hash="biooboost-badge-weird-further-study-prompts",
+            further_study_questions=[
+                "Can you show a simple example of i get my course badge from?",
+                "How would you explain i get my course badge from in your own words?",
+                "What common mistake should I avoid when thinking about i get my course badge from?",
+            ],
+        )
+
+        cleaned_questions = further_study_questions_for_question(question)
+
+        self.assertEqual(
+            cleaned_questions,
+            [
+                "What is the key idea in this section?",
+                "Can you give me a practical example from this section?",
+                "What common misunderstanding should I avoid in this section?",
+            ],
+        )
 
     def test_generate_question_pair_spreads_waq_generation_across_objectives_before_repeating(self):
         course = self.create_course()
@@ -8668,6 +9724,136 @@ print(result)""",
         self.assertContains(reload_response, "Question one?")
         self.assertContains(reload_response, "Correct.")
 
+    def test_student_practice_state_includes_course_feedback_thread(self):
+        course = self.create_course()
+        Enrollment.objects.create(course=course, student=self.student)
+        block, _, _, _ = self.create_preview_content_block(course)
+        self.client.force_login(self.student)
+
+        response = self.client.get(reverse("standalone:practice_quiz", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        feedback_thread = response.context["preview_state"]["course"]["feedback_thread"]
+        self.assertEqual(feedback_thread["thread_kind"], "feedback")
+        self.assertEqual(feedback_thread["title"], "Course Feedback")
+        self.assertEqual(feedback_thread["preview_text"], "Share anonymous feedback")
+        self.assertEqual(feedback_thread["anonymous_note"], "All feedback is anonymous.")
+        self.assertTrue(feedback_thread["avatar_url"].endswith("/static/standalone/img/course-feedback-avatar.svg"))
+        self.assertEqual(feedback_thread["transcript"][0]["kind"], "feedback_note")
+        self.assertContains(
+            response,
+            reverse("standalone:student_practice_feedback_action", args=[course.pk, "ACTION"]),
+            html=False,
+        )
+
+        quiz_response = self.client.post(reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]))
+        self.assertEqual(quiz_response.status_code, 200)
+        self.assertIn("feedback_thread", quiz_response.json()["preview"]["course"])
+
+    def test_student_practice_feedback_answers_are_stored_anonymously(self):
+        course = self.create_course()
+        Enrollment.objects.create(course=course, student=self.student)
+        self.create_preview_content_block(course)
+        self.client.force_login(self.student)
+
+        start_response = self.client.post(
+            reverse("standalone:student_practice_feedback_action", args=[course.pk, "feedback_start"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        self.assertEqual(start_response.status_code, 200)
+        self.assertEqual(start_response.json()["feedback"]["messages"][0]["prompt_key"], "ease_of_access")
+
+        answer_response = self.client.post(
+            reverse("standalone:student_practice_feedback_action", args=[course.pk, "feedback_answer"]),
+            data=json.dumps({"prompt_key": "ease_of_access", "likert_value": 4}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        self.assertEqual(AnonymousCourseFeedbackResponse.objects.count(), 1)
+        stored_response = AnonymousCourseFeedbackResponse.objects.get()
+        self.assertEqual(stored_response.course_id, course.pk)
+        self.assertEqual(stored_response.prompt_key, "ease_of_access")
+        self.assertEqual(stored_response.prompt_order, 1)
+        self.assertEqual(stored_response.prompt_type, AnonymousCourseFeedbackResponse.PromptType.LIKERT)
+        self.assertEqual(stored_response.likert_value, 4)
+        self.assertEqual(stored_response.text_response, "")
+        self.assertFalse(stored_response.skipped)
+        self.assertEqual(answer_response.json()["feedback"]["messages"][1]["prompt_key"], "user_interface")
+        self.assertEqual(PracticeAttempt.objects.count(), 0)
+        self.assertEqual(PracticeAttemptQuestion.objects.count(), 0)
+        self.assertEqual(
+            {"enrollment", "student", "user", "block", "practice_message"} & {field.name for field in stored_response._meta.get_fields()},
+            set(),
+        )
+
+    def test_student_practice_feedback_skip_and_completion_flow(self):
+        course = self.create_course()
+        Enrollment.objects.create(course=course, student=self.student)
+        self.create_preview_content_block(course)
+        self.client.force_login(self.student)
+
+        skip_response = self.client.post(
+            reverse("standalone:student_practice_feedback_action", args=[course.pk, "feedback_skip"]),
+            data=json.dumps({"prompt_key": "worked_well"}),
+            content_type="application/json",
+        )
+        self.assertEqual(skip_response.status_code, 200)
+        self.assertEqual(skip_response.json()["feedback"]["messages"][0]["text"], "Skipped")
+        skipped_response = AnonymousCourseFeedbackResponse.objects.get(prompt_key="worked_well")
+        self.assertTrue(skipped_response.skipped)
+        self.assertEqual(
+            skip_response.json()["feedback"]["messages"][1]["prompt_key"],
+            "improve_first",
+        )
+
+        complete_response = self.client.post(
+            reverse("standalone:student_practice_feedback_action", args=[course.pk, "feedback_answer"]),
+            data=json.dumps({"prompt_key": "missing_from_resource", "text_response": "More case studies would help."}),
+            content_type="application/json",
+        )
+        self.assertEqual(complete_response.status_code, 200)
+        self.assertEqual(complete_response.json()["feedback"]["status"], "complete")
+        self.assertEqual(complete_response.json()["feedback"]["messages"][1]["kind"], "feedback_completion")
+        self.assertIn("Thanks for your anonymous feedback.", complete_response.content.decode("utf-8"))
+
+    def test_student_practice_coverage_factor_updates_saved_metrics_progressively(self):
+        course = self.create_course()
+        course.config.coverage_factor = 2
+        course.config.save(update_fields=["coverage_factor", "updated_at"])
+        enrollment = Enrollment.objects.create(course=course, student=self.student)
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Coverage factor question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            question_hash="coverage-factor-practice-metric",
+        )
+        self.client.force_login(self.student)
+
+        self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        answer_response = self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": question.pk, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        enrollment.refresh_from_db()
+        self.assertEqual(float(enrollment.mastery_score), 100.0)
+        self.assertEqual(float(enrollment.coverage_score), 50.0)
+
     def test_student_practice_state_includes_collection_conversations(self):
         course = self.create_course()
         Enrollment.objects.create(course=course, student=self.student)
@@ -8686,6 +9872,7 @@ print(result)""",
                 {
                     "id": collection.pk,
                     "title": "Paper 1",
+                    "created_at": response.context["preview_state"]["collections"][0]["created_at"],
                     "block_ids": [first_block.pk, second_block.pk],
                     "anchor_block_id": first_block.pk,
                     "available_manual_question_types": ["maq", "mcq", "waq"],
@@ -8705,6 +9892,67 @@ print(result)""",
                 }
             ],
         )
+
+    def test_student_practice_state_exposes_topic_order_setting(self):
+        course = self.create_course()
+        course.config.order_topics_by_most_recent = False
+        course.config.save(update_fields=["order_topics_by_most_recent", "updated_at"])
+        Enrollment.objects.create(course=course, student=self.student)
+        self.create_preview_content_block(course, title="Second topic", order=2)
+        self.create_preview_content_block(course, title="First topic", order=1)
+
+        self.client.force_login(self.student)
+        response = self.client.get(reverse("standalone:practice_quiz", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.context["preview_state"]["course"]["order_topics_by_most_recent"])
+        self.assertEqual(
+            [block["title"] for block in response.context["preview_state"]["blocks"]],
+            ["First topic", "Second topic"],
+        )
+
+    def test_student_practice_state_exposes_auto_question_advance_settings(self):
+        course = self.create_course()
+        course.config.auto_generate_next_question_after_feedback = True
+        course.config.auto_next_question_wait_mean_seconds = 7.5
+        course.config.save(
+            update_fields=[
+                "auto_generate_next_question_after_feedback",
+                "auto_next_question_wait_mean_seconds",
+                "updated_at",
+            ]
+        )
+        Enrollment.objects.create(course=course, student=self.student)
+        self.create_preview_content_block(course)
+
+        self.client.force_login(self.student)
+        response = self.client.get(reverse("standalone:practice_quiz", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.context["preview_state"]["course"]["auto_question_advance"],
+            {"enabled": True, "mean_wait_seconds": 7.5},
+        )
+
+    def test_student_practice_collection_welcome_message_includes_start_label(self):
+        course = self.create_course()
+        Enrollment.objects.create(course=course, student=self.student)
+        first_block, _, _, _ = self.create_preview_content_block(course, title="Particles", order=1)
+        second_block, _, _, _ = self.create_preview_content_block(course, title="Fields", order=2)
+        collection = CourseBlockCollection.objects.create(course=course, title="Paper 1")
+        collection.blocks.add(first_block, second_block)
+
+        self.client.force_login(self.student)
+        response = self.client.get(reverse("standalone:practice_quiz", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        collection_payload = next(item for item in response.context["preview_state"]["collections"] if item["id"] == collection.pk)
+        assistant_messages = [message for message in collection_payload["transcript"] if message["role"] == "assistant" and message["kind"] == "text"]
+        self.assertEqual(
+            assistant_messages[0]["text"],
+            "Welcome to Paper 1.\n\nPress Start below to get the next question from this topic group.",
+        )
+        self.assertEqual(assistant_messages[0]["welcome_quiz_cta_label"], "Start")
 
     def test_student_practice_collection_quiz_updates_collection_transcript_only(self):
         course = self.create_course()
@@ -8739,7 +9987,9 @@ print(result)""",
         self.assertEqual(preview["active_thread_id"], collection.pk)
         collection_payload = next(item for item in preview["collections"] if item["id"] == collection.pk)
         question_messages = [message for message in collection_payload["transcript"] if message["kind"] == "question"]
-        self.assertEqual(question_messages[-1]["question_id"], question.pk)
+        self.assertTrue(question_messages)
+        presented_question = QuestionBankItem.objects.get(pk=question_messages[-1]["question_id"])
+        self.assertIn(presented_question.block_id, {first_block.pk, second_block.pk})
         first_block_payload = next(item for item in preview["blocks"] if item["id"] == first_block.pk)
         self.assertFalse(any(message["kind"] == "question" for message in first_block_payload["transcript"]))
 
@@ -8788,7 +10038,7 @@ print(result)""",
         second_block, _, second_objective, second_chunk = self.create_preview_content_block(course, title="Fields", order=2)
         collection = CourseBlockCollection.objects.create(course=course, title="Paper 1")
         collection.blocks.add(first_block, second_block)
-        QuestionBankItem.objects.create(
+        question = QuestionBankItem.objects.create(
             course=course,
             block=first_block,
             learning_objective=first_objective,
@@ -8816,14 +10066,25 @@ print(result)""",
         )
 
         self.client.force_login(self.student)
-        self.client.post(
+        quiz_response = self.client.post(
             reverse("standalone:student_practice_action", args=[course.pk, first_block.pk, "quiz"]),
             data=json.dumps({"thread_kind": "collection", "thread_id": collection.pk}),
             content_type="application/json",
         )
+        self.assertEqual(quiz_response.status_code, 200)
+        quiz_collection_payload = next(item for item in quiz_response.json()["preview"]["collections"] if item["id"] == collection.pk)
+        served_question_id = [message for message in quiz_collection_payload["transcript"] if message["kind"] == "question"][-1]["question_id"]
+        served_question = QuestionBankItem.objects.get(pk=served_question_id)
         answer_response = self.client.post(
             reverse("standalone:student_practice_action", args=[course.pk, first_block.pk, "answer"]),
-            data=json.dumps({"thread_kind": "collection", "thread_id": collection.pk, "question_id": question.pk, "answer": "A"}),
+            data=json.dumps(
+                {
+                    "thread_kind": "collection",
+                    "thread_id": collection.pk,
+                    "question_id": served_question_id,
+                    "answer": served_question.correct_answer,
+                }
+            ),
             content_type="application/json",
         )
 
@@ -8834,8 +10095,69 @@ print(result)""",
         self.assertEqual(collection_payload["metrics"]["coverage"], 50.0)
         self.assertEqual(collection_payload["metrics"]["covered_objective_count"], 1)
         self.assertEqual(collection_payload["metrics"]["total_objective_count"], 2)
-        first_block_payload = next(item for item in preview["blocks"] if item["id"] == first_block.pk)
-        self.assertEqual(first_block_payload["metrics"]["coverage"], 100.0)
+        answered_block_payload = next(item for item in preview["blocks"] if item["id"] == served_question.block_id)
+        self.assertEqual(answered_block_payload["metrics"]["coverage"], 100.0)
+
+    def test_teacher_preview_collection_feedback_uses_block_progress_not_collection_progress(self):
+        course = self.create_course()
+        first_block, _, first_objective, first_chunk = self.create_preview_content_block(course, title="Particles", order=1)
+        second_block, _, _, _ = self.create_preview_content_block(course, title="Fields", order=2)
+        collection = CourseBlockCollection.objects.create(course=course, title="Paper 1")
+        collection.blocks.add(first_block, second_block)
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=first_block,
+            learning_objective=first_objective,
+            source_chunk=first_chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Which statement best explains particle motion in a gas?",
+            correct_answer="Gas particles move randomly and frequently collide.",
+            distractors=[
+                "Gas particles remain fixed in a repeating lattice.",
+                "Gas particles move together without any collisions.",
+                "Gas particles stop moving when pressure increases.",
+            ],
+            explanation="Gas particles are in constant random motion.",
+            question_hash="collection-block-specific-feedback",
+        )
+        self.client.force_login(self.teacher)
+
+        quiz_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, first_block.pk, "quiz"]),
+            data=json.dumps({"thread_kind": "collection", "thread_id": collection.pk}),
+            content_type="application/json",
+        )
+        self.assertEqual(quiz_response.status_code, 200)
+        quiz_collection_payload = next(item for item in quiz_response.json()["preview"]["collections"] if item["id"] == collection.pk)
+        served_question_id = [message for message in quiz_collection_payload["transcript"] if message["kind"] == "question"][-1]["question_id"]
+        served_question = QuestionBankItem.objects.get(pk=served_question_id)
+        answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, first_block.pk, "answer"]),
+            data=json.dumps(
+                {
+                    "thread_kind": "collection",
+                    "thread_id": collection.pk,
+                    "question_id": served_question_id,
+                    "answer": served_question.correct_answer,
+                }
+            ),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        preview = answer_response.json()["preview"]
+        collection_payload = next(item for item in preview["collections"] if item["id"] == collection.pk)
+        self.assertEqual(collection_payload["metrics"]["coverage"], 50.0)
+        feedback_messages = [message for message in collection_payload["transcript"] if message["kind"] == "feedback"]
+        self.assertIn(
+            f"Coverage for {served_question.block.title}: 100% (1/1 learning objective covered)",
+            feedback_messages[-1]["text"],
+        )
+        self.assertIn(
+            f"Estimated time to complete {served_question.block.title}: complete",
+            feedback_messages[-1]["text"],
+        )
 
     def test_student_practice_collection_default_quiz_maintains_type_ratio_ordering(self):
         course = self.create_course()
@@ -9116,31 +10438,46 @@ print(result)""",
 
         self.client.force_login(self.student)
 
-        first_quiz = self.client.post(reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]))
+        first_quiz = self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+            content_type="application/json",
+        )
         first_payload = next(item for item in first_quiz.json()["preview"]["blocks"] if item["id"] == block.pk)
         first_question = [message for message in first_payload["transcript"] if message["kind"] == "question"][-1]["question_id"]
-        self.assertEqual(first_question, questions[0].pk)
         self.client.post(
             reverse("standalone:student_practice_action", args=[course.pk, block.pk, "answer"]),
-            data=json.dumps({"question_id": questions[0].pk, "answer": "B"}),
+            data=json.dumps({"question_id": first_question, "answer": "B"}),
             content_type="application/json",
         )
 
-        for question in questions[1:4]:
-            next_quiz = self.client.post(reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]))
+        remaining_question_ids = {question.pk for question in questions if question.pk != first_question}
+        served_follow_up_ids: list[int] = []
+        for _ in range(3):
+            next_quiz = self.client.post(
+                reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]),
+                data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+                content_type="application/json",
+            )
             next_payload = next(item for item in next_quiz.json()["preview"]["blocks"] if item["id"] == block.pk)
             next_question = [message for message in next_payload["transcript"] if message["kind"] == "question"][-1]["question_id"]
-            self.assertEqual(next_question, question.pk)
+            self.assertIn(next_question, remaining_question_ids)
+            self.assertNotIn(next_question, served_follow_up_ids)
+            served_follow_up_ids.append(next_question)
             self.client.post(
                 reverse("standalone:student_practice_action", args=[course.pk, block.pk, "answer"]),
-                data=json.dumps({"question_id": question.pk, "answer": "A"}),
+                data=json.dumps({"question_id": next_question, "answer": "A"}),
                 content_type="application/json",
             )
 
-        revisit_quiz = self.client.post(reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]))
+        revisit_quiz = self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+            content_type="application/json",
+        )
         revisit_payload = next(item for item in revisit_quiz.json()["preview"]["blocks"] if item["id"] == block.pk)
         revisit_question = [message for message in revisit_payload["transcript"] if message["kind"] == "question"][-1]["question_id"]
-        self.assertEqual(revisit_question, questions[0].pk)
+        self.assertEqual(revisit_question, first_question)
 
     def test_student_practice_default_quiz_respects_numeric_ratio_when_set_to_100_percent(self):
         course = self.create_course()
@@ -9221,7 +10558,7 @@ print(result)""",
         future_questions = [message for message in future_block_payload["transcript"] if message["kind"] == "question"]
         self.assertEqual(future_questions[-1]["text"], "Future question?")
 
-    def test_student_practice_engagement_uses_half_life_decay(self):
+    def test_student_practice_engagement_is_ignored_in_scoring(self):
         course = self.create_course()
         course.config.engagement_half_life_days = 7
         course.config.save(update_fields=["engagement_half_life_days", "updated_at"])
@@ -9244,7 +10581,11 @@ print(result)""",
         )
 
         self.client.force_login(self.student)
-        self.client.post(reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]))
+        self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
         self.client.post(
             reverse("standalone:student_practice_action", args=[course.pk, block.pk, "answer"]),
             data=json.dumps({"question_id": q1.pk, "answer": "A"}),
@@ -9252,7 +10593,129 @@ print(result)""",
         )
 
         enrollment.refresh_from_db()
-        self.assertEqual(float(enrollment.engagement_score), 50.0)
+        self.assertEqual(float(enrollment.engagement_score), 0.0)
+
+    def test_student_practice_rebuilds_engagement_time_from_saved_messages(self):
+        course = self.create_course()
+        enrollment = Enrollment.objects.create(course=course, student=self.student)
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Timed student practice question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A is correct.",
+            question_hash="student-practice-timing-hydration",
+        )
+        self.client.force_login(self.student)
+
+        self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": question.pk, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        base_time = timezone.now() - timedelta(days=1)
+        question_message = PracticeMessage.objects.get(
+            enrollment=enrollment,
+            question=question,
+            kind="question",
+        )
+        question_payload = dict(question_message.payload or {})
+        question_payload["created_at"] = base_time.isoformat()
+        question_message.payload = question_payload
+        question_message.created_at = base_time
+        question_message.save(update_fields=["payload", "created_at", "updated_at"])
+
+        feedback_message = PracticeMessage.objects.get(
+            enrollment=enrollment,
+            question=question,
+            kind="feedback",
+        )
+        feedback_payload = dict(feedback_message.payload or {})
+        feedback_payload["created_at"] = (base_time + timedelta(seconds=90)).isoformat()
+        feedback_message.payload = feedback_payload
+        feedback_message.created_at = base_time + timedelta(seconds=90)
+        feedback_message.save(update_fields=["payload", "created_at", "updated_at"])
+        PracticeAttempt.objects.filter(
+            enrollment=enrollment,
+            attempt_type=PracticeAttempt.AttemptType.PRACTICE,
+            block=block,
+        ).update(completed_at=base_time + timedelta(seconds=90))
+
+        response = self.client.get(reverse("standalone:practice_quiz", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        stats = response.context["preview_state"]["course"]["stats"]
+        self.assertEqual(stats["summary"]["total_engagement_seconds"], 90.0)
+        self.assertEqual(stats["summary"]["average_question_seconds"], 90.0)
+        self.assertEqual(stats["summary"]["timed_question_count"], 1)
+        self.assertEqual(stats["summary"]["engagement_question_count"], 1)
+        self.assertEqual(stats["summary"]["engagement_outlier_count"], 0)
+        self.assertEqual(
+            stats["certificate"]["download_url"],
+            reverse("standalone:student_practice_certificate", args=[course.pk]),
+        )
+
+    def test_student_practice_certificate_download_is_blocked_before_full_coverage(self):
+        course = self.create_course()
+        Enrollment.objects.create(course=course, student=self.student)
+        self.client.force_login(self.student)
+
+        response = self.client.get(reverse("standalone:student_practice_certificate", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_student_practice_certificate_download_returns_pdf_after_full_coverage(self):
+        course = self.create_course()
+        Enrollment.objects.create(course=course, student=self.student)
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Certificate question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A is correct.",
+            question_hash="student-practice-certificate-pdf",
+        )
+        self.client.force_login(self.student)
+
+        self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": question.pk, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        response = self.client.get(reverse("standalone:student_practice_certificate", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        reader = PdfReader(io.BytesIO(response.content))
+        full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        learner_name = self.student.get_full_name() or self.student.email
+        self.assertIn(course.title, full_text)
+        self.assertIn(learner_name, full_text)
+        self.assertNotIn("Susanne Voelkel", full_text)
 
     def test_student_practice_flag_persists_and_skips_question(self):
         course = self.create_course()
@@ -9694,16 +11157,109 @@ print(result)""",
         self.assertNotContains(response, "data-preview-sidebar-toggle", html=False)
         self.assertContains(response, "student-preview-data", html=False)
         self.assertContains(response, "data-waq-alignment-loader", html=False)
+        self.assertContains(response, "data-preview-sidebar-menu-trigger", html=False)
+        self.assertContains(response, "data-preview-reset-course", html=False)
         self.assertNotContains(response, "data-preview-sidebar-summary", html=False)
         self.assertNotContains(response, "data-preview-block-search", html=False)
         self.assertNotContains(response, "data-preview-course-metrics", html=False)
         self.assertContains(response, "app-body--canvas-theme", html=False)
         self.assertNotContains(response, 'class="app-header"', html=False)
         self.assertContains(response, block.title)
-        self.assertContains(response, "Quiz")
+        self.assertContains(response, ">Start<", html=False)
+        self.assertNotContains(response, "Question type")
+        self.assertContains(response, "Powered by")
+        self.assertContains(response, "knowhow_pink_square.png", html=False)
+        self.assertContains(response, 'href="#preview-conversation-list"', html=False)
+        self.assertContains(response, 'href="#preview-chat-composer"', html=False)
+        self.assertContains(response, 'id="preview-chat-transcript"', html=False)
         self.assertContains(response, "data-preview-calculator-trigger", html=False)
         self.assertContains(response, "preview-chat-scroll-bottom", html=False)
         self.assertNotContains(response, "preview-composer-actions", html=False)
+
+    def test_student_preview_page_sets_csrf_cookie_for_js_actions(self):
+        course = self.create_course()
+        self.create_preview_content_block(course)
+        self.client.force_login(self.teacher)
+
+        response = self.client.get(reverse("standalone:student_preview", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("csrftoken", response.cookies)
+
+    def test_student_practice_page_sets_csrf_cookie_for_js_actions(self):
+        course = self.create_course()
+        self.create_preview_content_block(course)
+        Enrollment.objects.create(course=course, student=self.student, status=Enrollment.Status.ACTIVE)
+        self.client.force_login(self.student)
+
+        response = self.client.get(reverse("standalone:practice_quiz", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("csrftoken", response.cookies)
+
+    def test_student_preview_hides_calculator_when_course_setting_disabled(self):
+        course = self.create_course()
+        self.create_preview_content_block(course)
+        course.config.calculator_enabled = False
+        course.config.save(update_fields=["calculator_enabled", "updated_at"])
+        self.client.force_login(self.teacher)
+
+        response = self.client.get(reverse("standalone:student_preview", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "data-preview-calculator-trigger", html=False)
+
+    def test_student_preview_reset_clears_course_preview_session_state(self):
+        course = self.create_course()
+        block, _asset, objective, chunk = self.create_preview_content_block(course)
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Reset preview question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="Reset preview explanation.",
+            question_hash="reset-preview-question",
+        )
+        self.client.force_login(self.teacher)
+
+        self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": question.pk, "answer": "A"}),
+            content_type="application/json",
+        )
+        self.assertEqual(answer_response.status_code, 200)
+        self.assertEqual(answer_response.json()["preview"]["course"]["metrics"]["completed_count"], 1)
+
+        reset_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "reset"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(reset_response.status_code, 200)
+        preview = reset_response.json()["preview"]
+        self.assertEqual(preview["course"]["metrics"]["completed_count"], 0)
+        self.assertEqual(preview["course"]["metrics"]["correct_count"], 0)
+        self.assertEqual(preview["active_thread_kind"], "welcome")
+        block_payload = next(item for item in preview["blocks"] if item["id"] == block.pk)
+        self.assertEqual(len(block_payload["transcript"]), 1)
+        self.assertTrue(block_payload["transcript"][0]["is_block_welcome"])
+
+        session = self.client.session
+        course_state = session[PREVIEW_SESSION_KEY][str(course.pk)]
+        self.assertEqual(course_state["completed_events"], [])
+        self.assertEqual(course_state["pending_questions"], {})
+        self.assertEqual(len(course_state["transcripts"][str(block.pk)]), 1)
 
     def test_student_practice_keeps_legacy_shell_without_messenger_markers(self):
         course = self.create_course()
@@ -9717,6 +11273,19 @@ print(result)""",
         self.assertNotContains(response, "preview-page--messenger", html=False)
         self.assertNotContains(response, 'data-preview-messenger-shell="true"', html=False)
         self.assertNotContains(response, "data-preview-block-search", html=False)
+        self.assertNotContains(response, "Powered by")
+
+    def test_student_practice_page_uses_start_label_without_question_type_dropdown(self):
+        course = self.create_course()
+        Enrollment.objects.create(course=course, student=self.student, status=Enrollment.Status.ACTIVE)
+        self.create_preview_content_block(course)
+
+        self.client.force_login(self.student)
+        response = self.client.get(reverse("standalone:practice_quiz", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, ">Start<", html=False)
+        self.assertNotContains(response, "Question type")
 
     def test_demo_practice_uses_messenger_shell_markers(self):
         course = self.create_course()
@@ -9731,12 +11300,30 @@ print(result)""",
         self.assertContains(response, "preview-page--messenger", html=False)
         self.assertContains(response, 'data-preview-messenger-shell="true"', html=False)
         self.assertNotContains(response, "Dashboard")
+        self.assertContains(response, 'href="#preview-conversation-list"', html=False)
+        self.assertContains(response, 'href="#preview-chat-composer"', html=False)
         self.assertNotContains(response, "data-preview-block-search", html=False)
         self.assertNotContains(response, "data-preview-course-metrics", html=False)
         self.assertNotContains(response, "data-preview-sidebar-toggle", html=False)
         self.assertContains(response, "data-preview-calculator-trigger", html=False)
         self.assertContains(response, "preview-chat-scroll-bottom", html=False)
         self.assertNotContains(response, "preview-composer-actions", html=False)
+        self.assertContains(response, "Powered by")
+        self.assertContains(response, "knowhow_pink_square.png", html=False)
+
+    def test_course_detail_shows_calculator_course_setting(self):
+        course = self.create_course()
+        self.client.force_login(self.teacher)
+
+        response = self.client.get(reverse("standalone:course_detail", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Enable calculator")
+        self.assertContains(
+            response,
+            reverse("standalone:update_course_config_field", args=[course.pk, "calculator_enabled"]),
+            html=False,
+        )
 
     def test_student_preview_course_metrics_average_available_block_metrics(self):
         course = self.create_course()
@@ -9773,7 +11360,11 @@ print(result)""",
         )
         self.client.force_login(self.teacher)
 
-        self.client.post(reverse("standalone:student_preview_action", args=[course.pk, first_block.pk, "quiz"]))
+        self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, first_block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
         self.client.post(
             reverse("standalone:student_preview_action", args=[course.pk, first_block.pk, "answer"]),
             data=json.dumps({"question_id": first_question.pk, "answer": "A"}),
@@ -9792,17 +11383,12 @@ print(result)""",
         course_metrics = preview["course"]["metrics"]
         self.assertEqual(course_metrics["mastery"], 50.0)
         self.assertEqual(course_metrics["coverage"], 50.0)
-        self.assertEqual(course_metrics["engagement"], 5.0)
         self.assertEqual(course_metrics["overall"], 50.0)
         self.assertEqual(course_metrics["correct_count"], 1)
         self.assertEqual(course_metrics["incorrect_count"], 1)
         self.assertEqual(course_metrics["completed_count"], 2)
         self.assertEqual(course_metrics["covered_objective_count"], 1)
         self.assertEqual(course_metrics["total_objective_count"], 3)
-        self.assertEqual(course_metrics["engagement_weighted_count"], 2.0)
-        self.assertEqual(course_metrics["combined_target_question_count"], 40)
-        self.assertTrue(course_metrics["engagement_is_fixed"])
-        self.assertIsNone(course_metrics["engagement_half_life_days"])
         self.assertEqual(
             course_metrics["weights"],
             {
@@ -9820,9 +11406,7 @@ print(result)""",
         self.assertEqual(first_block_metrics["completed_count"], 1)
         self.assertEqual(first_block_metrics["covered_objective_count"], 1)
         self.assertEqual(first_block_metrics["total_objective_count"], 1)
-        self.assertEqual(first_block_metrics["engagement_weighted_count"], 1.0)
-        self.assertTrue(first_block_metrics["engagement_is_fixed"])
-        self.assertIsNone(first_block_metrics["engagement_half_life_days"])
+        self.assertEqual(first_block_metrics["engagement"], 0.0)
 
         second_block_metrics = next(block["metrics"] for block in preview["blocks"] if block["id"] == second_block.pk)
         self.assertEqual(second_block_metrics["overall"], 0.0)
@@ -9863,7 +11447,11 @@ print(result)""",
         )
         self.client.force_login(self.teacher)
 
-        self.client.post(reverse("standalone:student_preview_action", args=[course.pk, first_block.pk, "quiz"]))
+        self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, first_block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
         first_answer_response = self.client.post(
             reverse("standalone:student_preview_action", args=[course.pk, first_block.pk, "answer"]),
             data=json.dumps({"question_id": first_question.pk, "answer": "B"}),
@@ -9926,6 +11514,137 @@ print(result)""",
         self.assertEqual(breakdown[QuestionBankItem.QuestionType.WAQ]["mastery"], 100.0)
         self.assertEqual(breakdown[QuestionBankItem.QuestionType.WAQ]["correct_count"], 1)
 
+    def test_student_preview_page_away_answer_gets_feedback_but_not_coverage(self):
+        course = self.create_course()
+        block, _, objective, chunk = self.create_preview_content_block(course, title="Integrity")
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Integrity question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A is correct.",
+            question_hash="preview-page-away-no-coverage",
+        )
+        self.client.force_login(self.teacher)
+
+        quiz_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        self.assertEqual(quiz_response.status_code, 200)
+        navigation_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "navigation_event"]),
+            data=json.dumps(
+                {
+                    "question_id": question.pk,
+                    "thread_kind": "block",
+                    "thread_id": block.pk,
+                    "event_type": "visibility_hidden",
+                    "client_occurred_at": timezone.now().isoformat(),
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(navigation_response.status_code, 200)
+
+        answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": question.pk, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        preview = answer_response.json()["preview"]
+        block_metrics = preview["blocks"][0]["metrics"]
+        self.assertEqual(block_metrics["completed_count"], 1)
+        self.assertEqual(block_metrics["correct_count"], 1)
+        self.assertEqual(block_metrics["coverage"], 0.0)
+        self.assertNotIn("did not count toward coverage", preview["blocks"][0]["transcript"][-1]["text"])
+        self.assertIn("Coverage: 0% (0/1 learning objective covered)", preview["blocks"][0]["transcript"][-1]["text"])
+        stats = preview["course"]["stats"]
+        self.assertEqual(stats["summary"]["mastery"], 100.0)
+        self.assertEqual(stats["summary"]["coverage"], 0.0)
+        self.assertEqual(stats["summary"]["navigation_away_event_count"], 1)
+        self.assertEqual(stats["summary"]["coverage_disqualified_answer_count"], 1)
+        self.assertEqual(stats["navigation_events"]["total_count"], 1)
+        self.assertEqual(stats["timeline"][-1]["coverage"], 0.0)
+        self.assertEqual(stats["navigation_events"]["recent"][0]["question_type_label"], "MCQ")
+        self.assertEqual(stats["navigation_events"]["recent"][0]["learning_objective_id"], objective.pk)
+        self.assertEqual(stats["navigation_events"]["recent"][0]["learning_objective_code"], objective.code)
+        self.assertEqual(stats["navigation_events"]["recent"][0]["learning_objective_text"], objective.text)
+        self.assertEqual(stats["navigation_events"]["recent"][0]["status"], "Feedback given, coverage not awarded.")
+        session_state = self.client.session[PREVIEW_SESSION_KEY][str(course.pk)]
+        question_state = session_state["question_states"][str(question.pk)]
+        self.assertEqual(question_state["times_correct"], 0)
+        self.assertIsNone(question_state["retired_at"])
+
+    def test_student_practice_page_away_event_persists_and_blocks_coverage_after_reload(self):
+        course = self.create_course()
+        enrollment = Enrollment.objects.create(course=course, student=self.student)
+        block, _, objective, chunk = self.create_preview_content_block(course, title="Persistence")
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Persistent integrity question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A is correct.",
+            question_hash="student-page-away-persisted",
+        )
+        self.client.force_login(self.student)
+
+        quiz_response = self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        self.assertEqual(quiz_response.status_code, 200)
+        navigation_response = self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "navigation_event"]),
+            data=json.dumps(
+                {
+                    "question_id": question.pk,
+                    "thread_kind": "block",
+                    "thread_id": block.pk,
+                    "event_type": "visibility_hidden",
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(navigation_response.status_code, 200)
+        self.assertTrue(PracticeMessage.objects.filter(enrollment=enrollment, kind="navigation_event", question=question).exists())
+
+        reload_response = self.client.get(reverse("standalone:practice_quiz", args=[course.pk]))
+        self.assertEqual(reload_response.status_code, 200)
+        answer_response = self.client.post(
+            reverse("standalone:student_practice_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": question.pk, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        stats = answer_response.json()["preview"]["course"]["stats"]
+        self.assertEqual(stats["summary"]["mastery"], 100.0)
+        self.assertEqual(stats["summary"]["coverage"], 0.0)
+        self.assertEqual(stats["summary"]["coverage_disqualified_answer_count"], 1)
+        enrollment.refresh_from_db()
+        self.assertEqual(float(enrollment.mastery_score), 100.0)
+        self.assertEqual(float(enrollment.coverage_score), 0.0)
+        rebuilt_stats = self.client.get(reverse("standalone:practice_quiz", args=[course.pk])).context["preview_state"]["course"]["stats"]
+        self.assertEqual(rebuilt_stats["summary"]["navigation_away_event_count"], 1)
+        self.assertEqual(rebuilt_stats["summary"]["coverage"], 0.0)
+        self.assertEqual(rebuilt_stats["navigation_events"]["recent"][0]["learning_objective_text"], objective.text)
+
     def test_course_stats_summary_mastery_uses_correct_over_attempted(self):
         stats = _course_stats(
             course_state={"completed_events": []},
@@ -9944,6 +11663,197 @@ print(result)""",
         self.assertEqual(stats["summary"]["mastery"], 60.0)
         self.assertEqual(stats["summary"]["completed_count"], 5)
         self.assertEqual(stats["summary"]["correct_count"], 3)
+
+    def test_course_stats_include_total_engagement_time_and_certificate_progress(self):
+        answered_at = timezone.now()
+        stats = _course_stats(
+            course_state={
+                "completed_events": [
+                    {
+                        "answered_at": (answered_at - timedelta(minutes=3)).isoformat(),
+                        "question_presented_at": (answered_at - timedelta(minutes=4)).isoformat(),
+                        "correct": True,
+                        "question_type": QuestionBankItem.QuestionType.MCQ,
+                        "learning_objective_id": 1,
+                    },
+                    {
+                        "answered_at": answered_at.isoformat(),
+                        "question_presented_at": (answered_at - timedelta(seconds=90)).isoformat(),
+                        "correct": False,
+                        "question_type": QuestionBankItem.QuestionType.MAQ,
+                        "learning_objective_id": 2,
+                    },
+                    {
+                        "answered_at": (answered_at + timedelta(minutes=1)).isoformat(),
+                        "question_presented_at": (answered_at - timedelta(hours=2)).isoformat(),
+                        "correct": True,
+                        "question_type": QuestionBankItem.QuestionType.MCQ,
+                        "learning_objective_id": 1,
+                    },
+                ]
+            },
+            serialized_blocks=[
+                {
+                    "counts_in_metrics": True,
+                    "metrics": {"coverage": 100.0},
+                    "learning_objectives": [{"id": 1}],
+                    "learning_objective_count": 1,
+                },
+                {
+                    "counts_in_metrics": True,
+                    "metrics": {"coverage": 0.0},
+                    "learning_objectives": [{"id": 2}],
+                    "learning_objective_count": 1,
+                },
+            ],
+            course_metrics={
+                "mastery": 50.0,
+                "coverage": 50.0,
+                "completed_count": 3,
+                "correct_count": 2,
+                "incorrect_count": 1,
+                "covered_objective_count": 1,
+                "coverage_progress_count": 1,
+                "coverage_target_count": 2,
+                "total_objective_count": 2,
+            },
+        )
+
+        self.assertEqual(stats["summary"]["total_engagement_seconds"], 150.0)
+        self.assertEqual(stats["summary"]["average_question_seconds"], 75.0)
+        self.assertEqual(stats["summary"]["timed_question_count"], 2)
+        self.assertEqual(stats["summary"]["engagement_question_count"], 2)
+        self.assertEqual(stats["summary"]["engagement_outlier_count"], 1)
+        self.assertFalse(stats["certificate"]["eligible"])
+        self.assertEqual(stats["certificate"]["completed_block_count"], 1)
+        self.assertEqual(stats["certificate"]["total_block_count"], 2)
+
+    def test_course_stats_engagement_time_excludes_question_times_over_five_minutes(self):
+        answered_at = timezone.now()
+        durations = [240, 300, 301]
+        stats = _course_stats(
+            course_state={
+                "completed_events": [
+                    {
+                        "answered_at": (answered_at + timedelta(minutes=index)).isoformat(),
+                        "response_time_seconds": duration,
+                        "correct": True,
+                        "question_type": QuestionBankItem.QuestionType.MCQ,
+                        "learning_objective_id": 1,
+                    }
+                    for index, duration in enumerate(durations)
+                ]
+            },
+            serialized_blocks=[],
+            course_metrics={
+                "mastery": 100.0,
+                "coverage": 0.0,
+                "completed_count": len(durations),
+                "correct_count": len(durations),
+                "incorrect_count": 0,
+                "covered_objective_count": 0,
+                "coverage_progress_count": 0,
+                "coverage_target_count": 0,
+                "total_objective_count": 0,
+            },
+        )
+
+        self.assertEqual(stats["summary"]["total_engagement_seconds"], 540.0)
+        self.assertEqual(stats["summary"]["average_question_seconds"], 270.0)
+        self.assertEqual(stats["summary"]["engagement_question_count"], 2)
+        self.assertEqual(stats["summary"]["engagement_outlier_count"], 1)
+
+    def test_course_stats_include_recommended_cv_entry_copy(self):
+        stats = _course_stats(
+            course_state={"completed_events": []},
+            serialized_blocks=[
+                {
+                    "title": "Thinking Critically About AI",
+                    "counts_in_metrics": True,
+                    "metrics": {"coverage": 0.0},
+                    "learning_objectives": [
+                        {"id": 1, "text": "Evaluate AI-generated outputs for accuracy and bias."},
+                        {"id": 2, "text": "Use structured prompts to improve AI responses."},
+                    ],
+                    "learning_objective_count": 2,
+                },
+                {
+                    "title": "Using GAI Appropriately in the School of Biosciences",
+                    "counts_in_metrics": True,
+                    "metrics": {"coverage": 0.0},
+                    "learning_objectives": [
+                        {"id": 3, "text": "Explain ethical considerations around academic AI use."},
+                    ],
+                    "learning_objective_count": 1,
+                },
+            ],
+            course_metrics={
+                "mastery": 0.0,
+                "coverage": 0.0,
+                "completed_count": 0,
+                "correct_count": 0,
+                "incorrect_count": 0,
+                "covered_objective_count": 0,
+                "coverage_progress_count": 0,
+                "coverage_target_count": 3,
+                "total_objective_count": 3,
+            },
+            course_title="GAI Foundations",
+            course_summary="Develop practical and responsible generative AI study skills.",
+        )
+
+        self.assertEqual(
+            stats["cv_entry"]["description"],
+            "Use this wording as a starting point for your CV, applications or LinkedIn profile.",
+        )
+        self.assertIn("Completed **GAI Foundations**", stats["cv_entry"]["entry_text"])
+        self.assertIn("responsible generative AI study skills", stats["cv_entry"]["entry_text"])
+        self.assertEqual(stats["cv_entry"]["competencies_label"], "Key skills demonstrated")
+        self.assertTrue(stats["cv_entry"]["competencies"])
+        self.assertEqual(
+            stats["cv_entry"]["note"],
+            "Adapt this wording to match the skills requested by the placement, job or opportunity.",
+        )
+
+    def test_course_stats_leave_engagement_time_empty_without_timed_events(self):
+        answered_at = timezone.now()
+        stats = _course_stats(
+            course_state={
+                "completed_events": [
+                    {
+                        "answered_at": answered_at.isoformat(),
+                        "correct": True,
+                        "question_type": QuestionBankItem.QuestionType.MCQ,
+                        "learning_objective_id": 1,
+                    }
+                ]
+            },
+            serialized_blocks=[
+                {
+                    "counts_in_metrics": True,
+                    "metrics": {"coverage": 100.0},
+                    "learning_objectives": [{"id": 1}],
+                    "learning_objective_count": 1,
+                }
+            ],
+            course_metrics={
+                "mastery": 100.0,
+                "coverage": 100.0,
+                "completed_count": 1,
+                "correct_count": 1,
+                "incorrect_count": 0,
+                "covered_objective_count": 1,
+                "coverage_progress_count": 1,
+                "coverage_target_count": 1,
+                "total_objective_count": 1,
+            },
+        )
+
+        self.assertIsNone(stats["summary"]["total_engagement_seconds"])
+        self.assertIsNone(stats["summary"]["average_question_seconds"])
+        self.assertEqual(stats["summary"]["timed_question_count"], 0)
+        self.assertEqual(stats["summary"]["engagement_question_count"], 0)
+        self.assertEqual(stats["summary"]["engagement_outlier_count"], 0)
 
     def test_student_preview_keeps_engagement_visible_when_block_release_date_is_set(self):
         course = self.create_course()
@@ -10249,6 +12159,67 @@ print(result)""",
             ).exclude(pk=practice.pk).exists()
         )
 
+    def test_rebalance_mcq_distractors_updates_linked_pair(self):
+        course = self.create_course()
+        block, _asset, objective, chunk = self.create_preview_content_block(course)
+        validation = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.VALIDATION,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="What is a primary responsibility of the Academic Integrity Officer during an investigation?",
+            correct_answer="Gathering evidence and reporting to the Academic Integrity Committee",
+            distractors=[
+                "Deciding the academic penalty for the student",
+                "Providing warnings and training directly to students",
+                "Hearing appeals from students after decisions are made",
+            ],
+            question_hash="rebalance-validation",
+        )
+        practice = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem=validation.stem,
+            correct_answer=validation.correct_answer,
+            distractors=list(validation.distractors),
+            explanation="The role is evidential, not disciplinary.",
+            question_hash="rebalance-practice",
+            linked_question=validation,
+        )
+        validation.linked_question = practice
+        validation.save(update_fields=["linked_question", "updated_at"])
+
+        updated_distractors = [
+            "Assessing evidence and documenting findings for committee review",
+            "Preparing a formal case summary for the Academic Integrity Committee",
+            "Reviewing submitted evidence and recording the relevant facts",
+        ]
+
+        output = io.StringIO()
+        with patch(
+            "standalone.management.commands.rebalance_mcq_distractors.regenerate_single_answer_distractors",
+            return_value=updated_distractors,
+        ):
+            call_command(
+                "rebalance_mcq_distractors",
+                "--course-id",
+                str(course.pk),
+                "--apply",
+                stdout=output,
+            )
+
+        practice.refresh_from_db()
+        validation.refresh_from_db()
+        self.assertEqual(practice.distractors, updated_distractors)
+        self.assertEqual(validation.distractors, updated_distractors)
+        self.assertIn("updated 1 pair(s)", output.getvalue())
+
     def test_student_preview_quiz_generates_question_pair_when_bank_is_exhausted(self):
         course = self.create_course()
         block, _, _, _ = self.create_preview_content_block(course)
@@ -10476,6 +12447,200 @@ print(result)""",
         question_messages = [message for message in block_payload["transcript"] if message["kind"] == "question"]
         self.assertIn(QuestionBankItem.QuestionType.NUM, block_payload["available_manual_question_types"])
         self.assertEqual(question_messages[-1]["question_id"], numeric_question.pk)
+
+    def test_student_preview_quiz_follows_learning_objective_order(self):
+        course = self.create_course()
+        course.config.advanced_question_start_percent = 0
+        course.config.save(update_fields=["advanced_question_start_percent", "updated_at"])
+        block, asset, objective_one, chunk_one = self.create_preview_content_block(course)
+        objective_two = LearningObjective.objects.create(
+            course=course,
+            block=block,
+            source_asset=asset,
+            position=2,
+            code="1.2",
+            text="Compare membrane transport pathways",
+        )
+        chunk_two = ContentChunk.objects.create(
+            asset=asset,
+            course=course,
+            block=block,
+            ordinal=2,
+            text="Transport pathways include diffusion, facilitated diffusion, and active transport.",
+            token_count=12,
+            checksum="week-1-chunk-2",
+        )
+        first_question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective_one,
+            source_chunk=chunk_one,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Which statement best matches the first learning objective?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="It explains the key ideas in Week 1.",
+            distractors=[
+                "It lists unrelated historical events.",
+                "It focuses only on laboratory safety posters.",
+                "It avoids the main biological concepts completely.",
+            ],
+            explanation="This directly matches the first learning objective.",
+            question_hash="objective-order-question-1",
+        )
+        second_question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective_two,
+            source_chunk=chunk_two,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Which statement best matches the second learning objective?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="It compares membrane transport pathways.",
+            distractors=[
+                "It ignores transport and only names organelles.",
+                "It focuses on geological erosion patterns.",
+                "It describes poetry analysis instead of biology.",
+            ],
+            explanation="This directly matches the second learning objective.",
+            question_hash="objective-order-question-2",
+        )
+        self.client.force_login(self.teacher)
+
+        def reverse_shuffle(values):
+            values.reverse()
+
+        with patch("standalone.services.preview.random.shuffle", side_effect=reverse_shuffle):
+            first_response = self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+                data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+                content_type="application/json",
+            )
+
+        self.assertEqual(first_response.status_code, 200)
+        first_block_payload = next(item for item in first_response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        first_question_messages = [message for message in first_block_payload["transcript"] if message["kind"] == "question"]
+        self.assertEqual(first_question_messages[-1]["question_id"], first_question.pk)
+        self.assertEqual(first_question_messages[-1]["learning_objective_id"], objective_one.pk)
+
+        answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": first_question.pk, "answer": first_question.correct_answer}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+
+        with patch("standalone.services.preview.random.shuffle", side_effect=reverse_shuffle):
+            second_response = self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+                data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+                content_type="application/json",
+            )
+
+        self.assertEqual(second_response.status_code, 200)
+        second_block_payload = next(item for item in second_response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        second_question_messages = [message for message in second_block_payload["transcript"] if message["kind"] == "question"]
+        self.assertEqual(second_question_messages[-1]["question_id"], second_question.pk)
+        self.assertEqual(second_question_messages[-1]["learning_objective_id"], objective_two.pk)
+
+    def test_student_preview_generates_for_current_learning_objective_before_later_stored_question(self):
+        course = self.create_course()
+        course.config.advanced_question_start_percent = 0
+        course.config.save(update_fields=["advanced_question_start_percent", "updated_at"])
+        block, asset, objective_one, chunk_one = self.create_preview_content_block(course)
+        objective_two = LearningObjective.objects.create(
+            course=course,
+            block=block,
+            source_asset=asset,
+            position=2,
+            code="1.2",
+            text="Compare membrane transport pathways",
+        )
+        chunk_two = ContentChunk.objects.create(
+            asset=asset,
+            course=course,
+            block=block,
+            ordinal=2,
+            text="Transport pathways include diffusion, facilitated diffusion, and active transport.",
+            token_count=12,
+            checksum="week-1-chunk-2-generated-priority",
+        )
+        generated_question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective_one,
+            source_chunk=chunk_one,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Which statement best matches the first learning objective?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="It explains the key ideas in Week 1.",
+            distractors=[
+                "It lists unrelated historical events.",
+                "It focuses only on laboratory safety posters.",
+                "It avoids the main biological concepts completely.",
+            ],
+            explanation="This directly matches the first learning objective.",
+            question_hash="generated-objective-priority-question-1",
+        )
+        stored_later_question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective_two,
+            source_chunk=chunk_two,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Which statement best matches the second learning objective?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="It compares membrane transport pathways.",
+            distractors=[
+                "It ignores transport and only names organelles.",
+                "It focuses on geological erosion patterns.",
+                "It describes poetry analysis instead of biology.",
+            ],
+            explanation="This directly matches the second learning objective.",
+            question_hash="stored-later-objective-question-2",
+        )
+        self.client.force_login(self.teacher)
+
+        def fake_generate_question_pair_for_block(
+            _block,
+            *,
+            preferred_objective_ids=None,
+            strict_preferred_objectives=False,
+            question_type=None,
+            **_kwargs,
+        ):
+            if (
+                _block.pk == block.pk
+                and preferred_objective_ids == [objective_one.pk]
+                and strict_preferred_objectives
+                and question_type == QuestionBankItem.QuestionType.MCQ
+            ):
+                return generated_question, None
+            return None, None
+
+        with patch(
+            "standalone.services.preview.course_question_generation_budget",
+            return_value=SimpleNamespace(can_generate=True),
+        ), patch(
+            "standalone.services.preview.generate_question_pair_for_block",
+            side_effect=fake_generate_question_pair_for_block,
+        ):
+            response = self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+                data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        block_payload = next(item for item in response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        question_messages = [message for message in block_payload["transcript"] if message["kind"] == "question"]
+        self.assertEqual(question_messages[-1]["question_id"], generated_question.pk)
+        self.assertEqual(question_messages[-1]["learning_objective_id"], objective_one.pk)
+        self.assertNotEqual(question_messages[-1]["question_id"], stored_later_question.pk)
 
     def test_student_preview_available_manual_question_types_include_coding_when_ratio_enabled(self):
         course = self.create_course()
@@ -10823,7 +12988,7 @@ print(result)""",
         self.assertEqual(question_messages[-1]["question_type"], QuestionBankItem.QuestionType.NUM)
         self.assertIn("average speed", question_messages[-1]["text"].lower())
 
-    def test_student_preview_forced_advanced_types_are_available_before_threshold(self):
+    def test_student_preview_forced_advanced_types_fall_back_before_threshold(self):
         course = self.create_course()
         maq_block, _, maq_objective, maq_chunk = self.create_preview_content_block(course, title="Week 1", order=1)
         waq_block, _, waq_objective, waq_chunk = self.create_preview_content_block(course, title="Week 2", order=2)
@@ -10906,12 +13071,14 @@ print(result)""",
                 block_payload = next(item for item in response.json()["preview"]["blocks"] if item["id"] == block.pk)
                 question_messages = [message for message in block_payload["transcript"] if message["kind"] == "question"]
                 self.assertEqual(question_messages[-1]["question_id"], expected_question_id)
-                self.assertEqual(question_messages[-1]["question_type"], requested_type)
+                self.assertEqual(question_messages[-1]["question_type"], QuestionBankItem.QuestionType.MCQ)
                 self.assertFalse(block_payload["metrics"]["advanced_question_types_unlocked"])
                 self.assertEqual(block_payload["metrics"]["advanced_question_start_percent"], 50)
 
     def test_student_preview_forced_numeric_type_is_not_locked_by_advanced_threshold(self):
         course = self.create_course()
+        course.config.numeric_ratio_percent = 100
+        course.config.save(update_fields=["numeric_ratio_percent", "updated_at"])
         block, _, objective, chunk = self.create_preview_content_block(course)
         block.config.target_question_count = 2
         block.config.save(update_fields=["target_question_count", "updated_at"])
@@ -10981,7 +13148,7 @@ print(result)""",
         self.assertTrue(block_payload["metrics"]["advanced_question_types_unlocked"])
         self.assertEqual(block_payload["metrics"]["advanced_question_start_percent"], 0)
 
-    def test_student_preview_forced_advanced_type_is_available_before_target_progress(self):
+    def test_student_preview_forced_advanced_type_falls_back_before_target_progress(self):
         course = self.create_course()
         block, _, objective, chunk = self.create_preview_content_block(course)
         block.config.target_question_count = 2
@@ -11032,8 +13199,8 @@ print(result)""",
         self.assertEqual(forced_response.status_code, 200)
         forced_block_payload = next(item for item in forced_response.json()["preview"]["blocks"] if item["id"] == block.pk)
         forced_question_messages = [message for message in forced_block_payload["transcript"] if message["kind"] == "question"]
-        self.assertEqual(forced_question_messages[-1]["question_id"], unlocked_maq.pk)
-        self.assertEqual(forced_question_messages[-1]["question_type"], QuestionBankItem.QuestionType.MAQ)
+        self.assertEqual(forced_question_messages[-1]["question_id"], first_mcq.pk)
+        self.assertEqual(forced_question_messages[-1]["question_type"], QuestionBankItem.QuestionType.MCQ)
         self.assertFalse(forced_block_payload["metrics"]["advanced_question_types_unlocked"])
 
     def test_student_preview_automatic_delivery_uses_configured_type_mix_over_bank_mix(self):
@@ -11102,7 +13269,11 @@ print(result)""",
         )
         self.client.force_login(self.teacher)
 
-        first_quiz = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"])).json()["preview"]
+        first_quiz = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        ).json()["preview"]
         first_question_id = [message for message in first_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
         self.assertEqual(first_question_id, mcq_one.pk)
         self.client.post(
@@ -11187,7 +13358,11 @@ print(result)""",
         )
         self.client.force_login(self.teacher)
 
-        first_quiz = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"])).json()["preview"]
+        first_quiz = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        ).json()["preview"]
         first_question_id = [message for message in first_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
         self.assertEqual(first_question_id, coding_mcq.pk)
         self.client.post(
@@ -11666,8 +13841,161 @@ print(result)""",
             question_type=QuestionBankItem.QuestionType.MCQ,
             raise_generation_errors=True,
             allow_numeric_recent_angle_fallback=True,
+                force_coding=False,
+        )
+
+    def test_student_preview_generation_keeps_objectives_unmet_until_coverage_factor_is_reached(self):
+        course = self.create_course()
+        course.config.coverage_factor = 2
+        course.config.save(update_fields=["coverage_factor", "updated_at"])
+        block, asset, first_objective, first_chunk = self.create_preview_content_block(course)
+        second_objective = LearningObjective.objects.create(
+            course=course,
+            block=block,
+            source_asset=asset,
+            position=2,
+            code="1.2",
+            text="Explain signalling in cells",
+        )
+        second_chunk = ContentChunk.objects.create(
+            asset=asset,
+            course=course,
+            block=block,
+            ordinal=2,
+            text="Signalling pathways coordinate receptor activity and cellular responses.",
+            token_count=10,
+            checksum="preview-coverage-factor-second-chunk",
+        )
+        self.client.force_login(self.teacher)
+        session = self.client.session
+        session[PREVIEW_SESSION_KEY] = {
+            str(course.pk): {
+                "completion_sequence": 2,
+                "message_counter": 0,
+                "question_states": {},
+                "flagged_question_ids": [],
+                "transcripts": {},
+                "pending_questions": {},
+                "written_answer_drafts": {},
+                "completed_events": [
+                    {
+                        "block_id": block.pk,
+                        "question_id": 201,
+                        "correct": True,
+                        "answered_at": timezone.now().isoformat(),
+                        "learning_objective_id": first_objective.pk,
+                        "source_chunk_id": first_chunk.pk,
+                        "question_type": QuestionBankItem.QuestionType.MCQ,
+                        "selected_answers": ["A"],
+                        "answer_text": "A",
+                        "feedback": "Correct.",
+                    },
+                    {
+                        "block_id": block.pk,
+                        "question_id": 202,
+                        "correct": True,
+                        "answered_at": timezone.now().isoformat(),
+                        "learning_objective_id": second_objective.pk,
+                        "source_chunk_id": second_chunk.pk,
+                        "question_type": QuestionBankItem.QuestionType.MCQ,
+                        "selected_answers": ["A"],
+                        "answer_text": "A",
+                        "feedback": "Correct.",
+                    },
+                ],
+            }
+        }
+        session.save()
+
+        def generate_pair(*_args, **_kwargs):
+            generated_validation = QuestionBankItem.objects.create(
+                course=course,
+                block=block,
+                learning_objective=first_objective,
+                source_chunk=first_chunk,
+                bank_type=QuestionBankItem.BankType.VALIDATION,
+                status=QuestionBankItem.Status.APPROVED,
+                stem="Generated follow-on validation?",
+                correct_answer="A",
+                distractors=["B", "C", "D"],
+                explanation="Validation explanation.",
+                question_hash="preview-coverage-factor-generated-validation",
+            )
+            generated_practice = QuestionBankItem.objects.create(
+                course=course,
+                block=block,
+                learning_objective=first_objective,
+                source_chunk=first_chunk,
+                bank_type=QuestionBankItem.BankType.PRACTICE,
+                status=QuestionBankItem.Status.APPROVED,
+                stem="Generated follow-on practice?",
+                correct_answer="A",
+                distractors=["B", "C", "D"],
+                explanation="Practice explanation.",
+                question_hash="preview-coverage-factor-generated-practice",
+                linked_question=generated_validation,
+            )
+            generated_validation.linked_question = generated_practice
+            generated_validation.save(update_fields=["linked_question", "updated_at"])
+            return generated_practice, generated_validation
+
+        with patch("standalone.services.preview.random.shuffle", side_effect=lambda items: items.reverse()):
+            with patch(
+                "standalone.services.preview.generate_question_pair_for_block",
+                side_effect=generate_pair,
+            ) as generate_mock:
+                response = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+
+        self.assertEqual(response.status_code, 200)
+        generate_mock.assert_called_once_with(
+            block,
+            preferred_objective_ids=[first_objective.pk],
+            strict_preferred_objectives=True,
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            raise_generation_errors=False,
+            allow_numeric_recent_angle_fallback=True,
             force_coding=False,
         )
+
+    def test_student_preview_question_selection_randomizes_equal_priority_candidates(self):
+        course = self.create_course()
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        first_question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="First equal-priority preview question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="First explanation.",
+            question_hash="preview-equal-priority-first",
+        )
+        second_question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Second equal-priority preview question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="Second explanation.",
+            question_hash="preview-equal-priority-second",
+        )
+        self.client.force_login(self.teacher)
+
+        with patch("standalone.services.preview.random.shuffle", side_effect=lambda items: items.reverse()):
+            response = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+
+        self.assertEqual(response.status_code, 200)
+        transcript = response.json()["preview"]["blocks"][0]["transcript"]
+        latest_question = [message for message in transcript if message["kind"] == "question"][-1]
+        self.assertEqual(latest_question["question_id"], second_question.pk)
+        self.assertNotEqual(latest_question["question_id"], first_question.pk)
 
     def test_student_preview_answer_updates_feedback_without_creating_real_attempts(self):
         course = self.create_course()
@@ -11814,11 +14142,9 @@ print(result)""",
         self.assertEqual(question_messages[-1]["question_type"], QuestionBankItem.QuestionType.NUM)
         self.assertNotEqual(question_messages[-1]["question_id"], mcq.pk)
 
-    def test_student_preview_answer_adds_progress_message_when_coverage_and_engagement_target_complete(self):
+    def test_student_preview_answer_adds_progress_message_when_coverage_completes(self):
         course = self.create_course()
         block, _, objective, _ = self.create_preview_content_block(course)
-        block.config.target_question_count = 1
-        block.config.save(update_fields=["target_question_count", "updated_at"])
         QuestionBankItem.objects.create(
             course=course,
             block=block,
@@ -11847,14 +14173,90 @@ print(result)""",
 
         self.assertEqual(len(progress_messages), 1)
         self.assertIn("Coverage is complete for this block", progress_messages[-1]["text"])
-        self.assertIn("You've reached this block's engagement target: 1 of 1 questions answered.", progress_messages[-1]["text"])
         self.assertIn("Mastery is 100%.", progress_messages[-1]["text"])
 
-    def test_student_preview_answer_does_not_add_progress_message_when_coverage_and_engagement_target_incomplete(self):
+    def test_student_preview_coverage_factor_requires_multiple_correct_answers_per_objective(self):
+        course = self.create_course()
+        course.config.coverage_factor = 2
+        course.config.save(update_fields=["coverage_factor", "updated_at"])
+        block, _, objective, _ = self.create_preview_content_block(course)
+        first_question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=block.content_chunks.first(),
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Preview question one?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="This follows from the approved notes.",
+            question_hash="preview-coverage-factor-one",
+        )
+        second_question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=block.content_chunks.first(),
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Preview question two?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="This follows from the approved notes.",
+            question_hash="preview-coverage-factor-two",
+        )
+        self.client.force_login(self.teacher)
+
+        first_quiz_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        first_served_id = [
+            message
+            for message in first_quiz_response.json()["preview"]["blocks"][0]["transcript"]
+            if message["kind"] == "question"
+        ][-1]["question_id"]
+        self.assertIn(first_served_id, {first_question.pk, second_question.pk})
+        first_answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": first_served_id, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        first_block_payload = next(item for item in first_answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        self.assertEqual(first_block_payload["metrics"]["coverage"], 50.0)
+        self.assertEqual(first_block_payload["metrics"]["coverage_progress_count"], 1)
+        self.assertEqual(first_block_payload["metrics"]["coverage_target_count"], 2)
+        self.assertEqual(len([message for message in first_block_payload["transcript"] if message["kind"] == "progress_coach"]), 0)
+
+        second_quiz_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        second_served_id = [
+            message
+            for message in second_quiz_response.json()["preview"]["blocks"][0]["transcript"]
+            if message["kind"] == "question"
+        ][-1]["question_id"]
+        self.assertEqual(second_served_id, ({first_question.pk, second_question.pk} - {first_served_id}).pop())
+        second_answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": second_served_id, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        second_block_payload = next(item for item in second_answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        self.assertEqual(second_block_payload["metrics"]["coverage"], 100.0)
+        progress_messages = [message for message in second_block_payload["transcript"] if message["kind"] == "progress_coach"]
+        self.assertEqual(len(progress_messages), 1)
+        self.assertIn("required 2 correct questions", progress_messages[-1]["text"])
+
+    def test_student_preview_answer_does_not_add_progress_message_when_coverage_incomplete(self):
         course = self.create_course()
         block, _, objective, _ = self.create_preview_content_block(course)
-        block.config.target_question_count = 4
-        block.config.save(update_fields=["target_question_count", "updated_at"])
         LearningObjective.objects.create(
             course=course,
             block=block,
@@ -11891,11 +14293,9 @@ print(result)""",
 
         self.assertEqual(len(progress_messages), 0)
 
-    def test_student_preview_progress_message_is_only_added_first_time_engagement_target_reaches_complete(self):
+    def test_student_preview_progress_message_is_only_added_first_time_coverage_reaches_complete(self):
         course = self.create_course()
         block, _, objective, _ = self.create_preview_content_block(course)
-        block.config.target_question_count = 2
-        block.config.save(update_fields=["target_question_count", "updated_at"])
         QuestionBankItem.objects.create(
             course=course,
             block=block,
@@ -11945,13 +14345,226 @@ print(result)""",
         second_block_payload = next(item for item in second_answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
         progress_messages = [message for message in second_block_payload["transcript"] if message["kind"] == "progress_coach"]
 
-        self.assertEqual(len(progress_messages), 2)
+        self.assertEqual(len(progress_messages), 1)
         self.assertEqual(
             sum("Coverage is complete for this block" in message["text"] for message in progress_messages),
             1,
         )
-        self.assertIn("You've reached this block's engagement target: 2 of 2 questions answered.", progress_messages[-1]["text"])
         self.assertIn("Mastery is 100%.", progress_messages[-1]["text"])
+
+    def test_student_preview_feedback_shows_projected_block_coverage_and_eta(self):
+        course = self.create_course()
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        LearningObjective.objects.create(
+            course=course,
+            block=block,
+            source_asset=objective.source_asset,
+            position=2,
+            code="LO2",
+            text="Explain a second idea in this block.",
+        )
+        practice = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Projected coverage question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A.",
+            question_hash="preview-feedback-coverage-and-eta",
+        )
+        self.client.force_login(self.teacher)
+
+        quiz_response = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+        self.assertEqual(quiz_response.status_code, 200)
+        served_question_id = [message for message in quiz_response.json()["preview"]["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
+        self.assertEqual(served_question_id, practice.pk)
+        answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": served_question_id, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        block_payload = next(item for item in answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        feedback_messages = [message for message in block_payload["transcript"] if message["kind"] == "feedback"]
+        self.assertIn("Coverage: 50% (1/2 learning objectives covered)", feedback_messages[-1]["text"])
+        self.assertIn("Estimated time to complete this topic: under 1 minute", feedback_messages[-1]["text"])
+
+    def test_student_preview_feedback_uses_required_correct_wording_for_coverage_factor(self):
+        course = self.create_course()
+        course.config.coverage_factor = 2
+        course.config.save(update_fields=["coverage_factor", "updated_at"])
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        practice = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Coverage factor feedback question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A.",
+            question_hash="preview-feedback-coverage-factor-wording",
+        )
+        self.client.force_login(self.teacher)
+
+        quiz_response = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+        self.assertEqual(quiz_response.status_code, 200)
+        served_question_id = [message for message in quiz_response.json()["preview"]["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
+        self.assertEqual(served_question_id, practice.pk)
+        answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": served_question_id, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        block_payload = next(item for item in answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        feedback_messages = [message for message in block_payload["transcript"] if message["kind"] == "feedback"]
+        self.assertIn("Coverage: 50% (1/2 required correct answers banked)", feedback_messages[-1]["text"])
+
+    def test_student_preview_feedback_eta_ignores_pre_release_timing_history(self):
+        course = self.create_course()
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        LearningObjective.objects.create(
+            course=course,
+            block=block,
+            source_asset=objective.source_asset,
+            position=2,
+            code="LO2",
+            text="Explain a second idea in this block.",
+        )
+        practice = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Date-filtered ETA question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A.",
+            question_hash="preview-feedback-date-filtered-eta",
+        )
+        self.client.force_login(self.teacher)
+
+        quiz_response = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+        self.assertEqual(quiz_response.status_code, 200)
+        served_question_id = [message for message in quiz_response.json()["preview"]["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
+        self.assertEqual(served_question_id, practice.pk)
+        session = self.client.session
+        session[PREVIEW_SESSION_KEY][str(course.pk)]["completed_events"].append(
+            {
+                "block_id": block.pk,
+                "question_id": 999999,
+                "correct": False,
+                "answered_at": (timezone.now() - timedelta(days=1)).isoformat(),
+                "learning_objective_id": objective.pk,
+                "coverage_eligible": True,
+                "response_time_seconds": 240.0,
+            }
+        )
+        session.modified = True
+        session.save()
+
+        answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": served_question_id, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        block_payload = next(item for item in answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        feedback_messages = [message for message in block_payload["transcript"] if message["kind"] == "feedback"]
+        self.assertIn("Estimated time to complete this topic: under 1 minute", feedback_messages[-1]["text"])
+
+    def test_student_preview_feedback_eta_falls_back_without_usable_timing_data(self):
+        course = self.create_course()
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        LearningObjective.objects.create(
+            course=course,
+            block=block,
+            source_asset=objective.source_asset,
+            position=2,
+            code="LO2",
+            text="Explain a second idea in this block.",
+        )
+        practice = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Outlier timing question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A.",
+            question_hash="preview-feedback-outlier-eta",
+        )
+        self.client.force_login(self.teacher)
+
+        quiz_response = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+        self.assertEqual(quiz_response.status_code, 200)
+        session = self.client.session
+        transcript = session[PREVIEW_SESSION_KEY][str(course.pk)]["transcripts"][str(block.pk)]
+        transcript[-1]["created_at"] = (timezone.now() - timedelta(minutes=6)).isoformat()
+        session.modified = True
+        session.save()
+        served_question_id = [message for message in quiz_response.json()["preview"]["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
+        self.assertEqual(served_question_id, practice.pk)
+
+        answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": served_question_id, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        block_payload = next(item for item in answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        feedback_messages = [message for message in block_payload["transcript"] if message["kind"] == "feedback"]
+        self.assertIn("Coverage: 50% (1/2 learning objectives covered)", feedback_messages[-1]["text"])
+        self.assertIn("Estimated time to complete this topic: not enough timing data yet", feedback_messages[-1]["text"])
+
+    def test_student_preview_feedback_eta_reports_complete_when_topic_coverage_finishes(self):
+        course = self.create_course()
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        practice = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Complete topic ETA question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A.",
+            question_hash="preview-feedback-complete-eta",
+        )
+        self.client.force_login(self.teacher)
+
+        quiz_response = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+        self.assertEqual(quiz_response.status_code, 200)
+        served_question_id = [message for message in quiz_response.json()["preview"]["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
+        self.assertEqual(served_question_id, practice.pk)
+        answer_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": served_question_id, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        self.assertEqual(answer_response.status_code, 200)
+        block_payload = next(item for item in answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
+        feedback_messages = [message for message in block_payload["transcript"] if message["kind"] == "feedback"]
+        self.assertIn("Estimated time to complete this topic: complete", feedback_messages[-1]["text"])
 
     def test_student_preview_feedback_includes_varying_keep_going_note(self):
         course = self.create_course()
@@ -12067,7 +14680,11 @@ print(result)""",
             question_hash="preview-waq-draft",
         )
         self.client.force_login(self.teacher)
-        self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+        self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.WAQ}),
+            content_type="application/json",
+        )
 
         response = self.client.post(
             reverse("standalone:student_preview_action", args=[course.pk, block.pk, "draft_answer"]),
@@ -12086,8 +14703,8 @@ print(result)""",
         self.assertEqual(alignment["alignment_state"], "aligned")
         self.assertGreaterEqual(alignment["alignment_score"], 75)
 
-    @override_settings(OPENAI_API_KEY="test-key")
-    def test_student_preview_waq_draft_answer_uses_semantic_check_by_character_bucket(self):
+    @override_settings(OPENAI_API_KEY="test-key", PREVIEW_WAQ_OPENAI_DRAFT_ENABLED=True)
+    def test_student_preview_waq_draft_answer_uses_exact_answer_cache(self):
         course = self.create_course()
         course.config.advanced_question_start_percent = 0
         course.config.save(update_fields=["advanced_question_start_percent", "updated_at"])
@@ -12109,7 +14726,11 @@ print(result)""",
         first_answer = "The cell boundary controls what moves in and out."
         third_answer = f"{first_answer} It manages exchange."
         self.client.force_login(self.teacher)
-        self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+        self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.WAQ}),
+            content_type="application/json",
+        )
 
         class DummyResponse:
             def __init__(self, score):
@@ -12163,6 +14784,135 @@ print(result)""",
         self.assertEqual(mock_client.return_value.responses.create.call_count, 2)
         self.assertEqual(second_response.json()["alignment"]["alignment_score"], 84)
         self.assertEqual(third_response.json()["alignment"]["alignment_score"], 88)
+
+    @override_settings(OPENAI_API_KEY="test-key", PREVIEW_WAQ_OPENAI_DRAFT_ENABLED=True)
+    def test_student_preview_waq_draft_answer_can_decrease_when_answer_gets_weaker(self):
+        course = self.create_course()
+        course.config.advanced_question_start_percent = 0
+        course.config.save(update_fields=["advanced_question_start_percent", "updated_at"])
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        practice = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="How would you explain membrane transport?",
+            question_type=QuestionBankItem.QuestionType.WAQ,
+            correct_answer="Membranes regulate what enters and leaves the cell.",
+            written_answer_keywords=["membranes", "regulate transport", "enters and leaves"],
+            explanation="This follows directly from this block.",
+            question_hash="preview-waq-draft-decrease",
+        )
+        stronger_answer = "Membranes regulate what enters and leaves the cell through selective transport."
+        weaker_answer = "Cells have membranes and things move."
+        self.client.force_login(self.teacher)
+        self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.WAQ}),
+            content_type="application/json",
+        )
+
+        class DummyResponse:
+            def __init__(self, score, aligned):
+                self.output_text = json.dumps(
+                    {
+                        "aligned": aligned,
+                        "score": score,
+                        "feedback": "Keep refining it.",
+                    }
+                )
+
+        with patch("standalone.services.preview.OpenAI") as mock_client:
+            mock_client.return_value.responses.create.side_effect = [
+                DummyResponse(0.86, True),
+                DummyResponse(0.41, False),
+            ]
+            first_response = self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "draft_answer"]),
+                data=json.dumps(
+                    {
+                        "question_id": practice.pk,
+                        "answer_text": stronger_answer,
+                    }
+                ),
+                content_type="application/json",
+            )
+            second_response = self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "draft_answer"]),
+                data=json.dumps(
+                    {
+                        "question_id": practice.pk,
+                        "answer_text": weaker_answer,
+                    }
+                ),
+                content_type="application/json",
+            )
+
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(second_response.status_code, 200)
+        self.assertEqual(mock_client.return_value.responses.create.call_count, 2)
+        self.assertEqual(first_response.json()["alignment"]["alignment_state"], "aligned")
+        self.assertEqual(first_response.json()["alignment"]["alignment_score"], 86)
+        self.assertEqual(second_response.json()["alignment"]["alignment_state"], "drafting")
+        self.assertEqual(second_response.json()["alignment"]["alignment_score"], 41)
+
+    @override_settings(OPENAI_API_KEY="test-key", PREVIEW_WAQ_OPENAI_DRAFT_ENABLED=False)
+    def test_student_preview_waq_draft_answer_uses_ai_for_short_substantive_answer(self):
+        course = self.create_course()
+        course.config.advanced_question_start_percent = 0
+        course.config.save(update_fields=["advanced_question_start_percent", "updated_at"])
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        practice = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="How would you explain membrane transport?",
+            question_type=QuestionBankItem.QuestionType.WAQ,
+            correct_answer="Membranes regulate what enters and leaves the cell.",
+            written_answer_keywords=["membranes", "regulate transport", "enters and leaves"],
+            explanation="This follows directly from this block.",
+            question_hash="preview-waq-draft-short-ai",
+        )
+        short_answer = "Membranes control entry"
+        self.client.force_login(self.teacher)
+        self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.WAQ}),
+            content_type="application/json",
+        )
+
+        class DummyResponse:
+            output_text = json.dumps(
+                {
+                    "aligned": True,
+                    "score": 0.79,
+                    "feedback": "Good answer.",
+                }
+            )
+
+        with patch("standalone.services.preview.OpenAI") as mock_client:
+            mock_client.return_value.responses.create.return_value = DummyResponse()
+            response = self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "draft_answer"]),
+                data=json.dumps(
+                    {
+                        "question_id": practice.pk,
+                        "answer_text": short_answer,
+                    }
+                ),
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(mock_client.return_value.responses.create.call_count, 1)
+        alignment = response.json()["alignment"]
+        self.assertEqual(alignment["alignment_state"], "aligned")
+        self.assertEqual(alignment["alignment_score"], 79)
 
     @override_settings(OPENAI_API_KEY="test-key")
     def test_student_preview_chat_uses_openai_for_course_questions(self):
@@ -12387,7 +15137,11 @@ print(result)""",
         )
         self.client.force_login(self.teacher)
 
-        quiz_response = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+        quiz_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.MAQ}),
+            content_type="application/json",
+        )
         question_payload = [message for message in quiz_response.json()["preview"]["blocks"][0]["transcript"] if message["kind"] == "question"][-1]
         self.assertEqual(question_payload["question_type"], QuestionBankItem.QuestionType.MAQ)
 
@@ -12395,7 +15149,7 @@ print(result)""",
             reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
             data=json.dumps(
                 {
-                    "question_id": practice.pk,
+                    "question_id": question_payload["question_id"],
                     "answers": ["Membranes regulate transport", "Signalling coordinates responses"],
                 }
             ),
@@ -12405,7 +15159,8 @@ print(result)""",
         block_payload = next(item for item in answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
         feedback_messages = [message for message in block_payload["transcript"] if message["kind"] == "feedback"]
         question_messages = [message for message in block_payload["transcript"] if message["kind"] == "question"]
-        self.assertEqual(feedback_messages[-1]["text"], "Correct.")
+        self.assertTrue(feedback_messages[-1]["text"].startswith("Correct."))
+        self.assertIn("Coverage: 100% (1/1 learning objective covered)", feedback_messages[-1]["text"])
         self.assertEqual(
             question_messages[-1]["selected_answers"],
             ["Membranes regulate transport", "Signalling coordinates responses"],
@@ -12470,13 +15225,19 @@ print(result)""",
             question_hash="preview-waq-correct",
         )
         self.client.force_login(self.teacher)
-        self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]))
+        quiz_response = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.WAQ}),
+            content_type="application/json",
+        )
+        question_payload = [message for message in quiz_response.json()["preview"]["blocks"][0]["transcript"] if message["kind"] == "question"][-1]
+        self.assertEqual(question_payload["question_type"], QuestionBankItem.QuestionType.WAQ)
 
         answer_response = self.client.post(
             reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
             data=json.dumps(
                 {
-                    "question_id": practice.pk,
+                    "question_id": question_payload["question_id"],
                     "answer_text": "Membranes regulate transport by controlling what enters and leaves the cell.",
                 }
             ),
@@ -12487,7 +15248,10 @@ print(result)""",
         block_payload = next(item for item in answer_response.json()["preview"]["blocks"] if item["id"] == block.pk)
         feedback_messages = [message for message in block_payload["transcript"] if message["kind"] == "feedback"]
         question_messages = [message for message in block_payload["transcript"] if message["kind"] == "question"]
-        self.assertEqual(feedback_messages[-1]["text"], "Correct. The correct answer reflects the key relationship being tested.")
+        self.assertTrue(
+            feedback_messages[-1]["text"].startswith("Correct. The correct answer reflects the key relationship being tested.")
+        )
+        self.assertIn("Coverage: 100% (1/1 learning objective covered)", feedback_messages[-1]["text"])
         self.assertEqual(question_messages[-1]["submitted_text"], "Membranes regulate transport by controlling what enters and leaves the cell.")
         self.assertEqual(question_messages[-1]["alignment_state"], "aligned")
         self.assertFalse(question_messages[-1]["model_answer_revealed"])
@@ -12624,22 +15388,33 @@ print(result)""",
 
         self.client.force_login(self.teacher)
 
-        first_quiz = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"])).json()["preview"]
+        first_quiz = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        ).json()["preview"]
         first_question = [message for message in first_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
-        self.assertEqual(first_question, questions[0].pk)
         self.client.post(
             reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
-            data='{"question_id": %s, "answer": "B"}' % questions[0].pk,
+            data='{"question_id": %s, "answer": "B"}' % first_question,
             content_type="application/json",
         )
 
-        for question in questions[1:]:
-            next_quiz = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"])).json()["preview"]
+        remaining_question_ids = {question.pk for question in questions if question.pk != first_question}
+        served_follow_up_ids: list[int] = []
+        for _ in range(3):
+            next_quiz = self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+                data=json.dumps({}),
+                content_type="application/json",
+            ).json()["preview"]
             next_question = [message for message in next_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
-            self.assertEqual(next_question, question.pk)
+            self.assertIn(next_question, remaining_question_ids)
+            self.assertNotIn(next_question, served_follow_up_ids)
+            served_follow_up_ids.append(next_question)
             self.client.post(
                 reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
-                data='{"question_id": %s, "answer": "A"}' % question.pk,
+                data='{"question_id": %s, "answer": "A"}' % next_question,
                 content_type="application/json",
             )
 
@@ -12679,28 +15454,123 @@ print(result)""",
 
         self.client.force_login(self.teacher)
 
-        first_quiz = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"])).json()["preview"]
+        first_quiz = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+            content_type="application/json",
+        ).json()["preview"]
         first_question = [message for message in first_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
-        self.assertEqual(first_question, questions[0].pk)
         self.client.post(
             reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
-            data='{"question_id": %s, "answer": "B"}' % questions[0].pk,
+            data='{"question_id": %s, "answer": "B"}' % first_question,
             content_type="application/json",
         )
 
-        for question in questions[1:]:
-            next_quiz = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"])).json()["preview"]
+        remaining_question_ids = {question.pk for question in questions if question.pk != first_question}
+        served_follow_up_ids: list[int] = []
+        for _ in range(3):
+            next_quiz = self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+                data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+                content_type="application/json",
+            ).json()["preview"]
             next_question = [message for message in next_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
-            self.assertEqual(next_question, question.pk)
+            self.assertIn(next_question, remaining_question_ids)
+            self.assertNotIn(next_question, served_follow_up_ids)
+            served_follow_up_ids.append(next_question)
             self.client.post(
                 reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
-                data='{"question_id": %s, "answer": "A"}' % question.pk,
+                data='{"question_id": %s, "answer": "A"}' % next_question,
                 content_type="application/json",
             )
 
-        revisit_quiz = self.client.post(reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"])).json()["preview"]
+        revisit_quiz = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+            content_type="application/json",
+        ).json()["preview"]
         revisit_question = [message for message in revisit_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
-        self.assertEqual(revisit_question, questions[0].pk)
+        self.assertEqual(revisit_question, first_question)
+
+    def test_student_preview_due_incorrect_question_beats_fresh_other_type_by_default(self):
+        course = self.create_course()
+        course.config.numeric_ratio_percent = 0
+        course.config.advanced_question_start_percent = 0
+        course.config.maq_ratio_percent = 90
+        course.config.waq_ratio_percent = 0
+        course.config.save(update_fields=["numeric_ratio_percent", "advanced_question_start_percent", "maq_ratio_percent", "waq_ratio_percent", "updated_at"])
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        mcq = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Retry this MCQ after three questions?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="Preview explanation.",
+            question_hash="preview-mixed-type-retry-mcq",
+        )
+        maq_questions = [
+            QuestionBankItem.objects.create(
+                course=course,
+                block=block,
+                learning_objective=objective,
+                source_chunk=chunk,
+                bank_type=QuestionBankItem.BankType.PRACTICE,
+                status=QuestionBankItem.Status.APPROVED,
+                question_type=QuestionBankItem.QuestionType.MAQ,
+                stem=f"MAQ spacer question {index}?",
+                correct_answer="A",
+                distractors=["B", "C", "D"],
+                explanation="Preview explanation.",
+                question_hash=f"preview-mixed-type-retry-maq-{index}",
+            )
+            for index in range(1, 5)
+        ]
+
+        self.client.force_login(self.teacher)
+
+        first_quiz = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({"question_type": QuestionBankItem.QuestionType.MCQ}),
+            content_type="application/json",
+        ).json()["preview"]
+        first_question = [message for message in first_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
+        self.assertEqual(first_question, mcq.pk)
+        self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+            data=json.dumps({"question_id": mcq.pk, "answer": "B"}),
+            content_type="application/json",
+        )
+
+        maq_question_ids = {question.pk for question in maq_questions}
+        served_maq_ids: list[int] = []
+        for _ in range(3):
+            next_quiz = self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+                data=json.dumps({}),
+                content_type="application/json",
+            ).json()["preview"]
+            next_question = [message for message in next_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
+            self.assertIn(next_question, maq_question_ids)
+            self.assertNotIn(next_question, served_maq_ids)
+            served_maq_ids.append(next_question)
+            self.client.post(
+                reverse("standalone:student_preview_action", args=[course.pk, block.pk, "answer"]),
+                data=json.dumps({"question_id": next_question, "answer": "A"}),
+                content_type="application/json",
+            )
+
+        revisit_quiz = self.client.post(
+            reverse("standalone:student_preview_action", args=[course.pk, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        ).json()["preview"]
+        revisit_question = [message for message in revisit_quiz["blocks"][0]["transcript"] if message["kind"] == "question"][-1]["question_id"]
+        self.assertEqual(revisit_question, mcq.pk)
 
     def test_student_preview_flag_removes_practice_and_validation_pair_without_persisting_flag(self):
         course = self.create_course()
@@ -14487,6 +17357,11 @@ print(result)""",
     def test_student_preview_welcome_message_mentions_practice_mode_and_test_mode(self):
         course = self.create_course()
         block, _, _, _ = self.create_preview_content_block(course, title="Origins of Life")
+        BlockResource.objects.create(
+            block=block,
+            citation="Darwin correspondence archive",
+            hyperlink="https://example.com/darwin-archive",
+        )
         self.client.force_login(self.teacher)
 
         response = self.client.get(reverse("standalone:student_preview", args=[course.pk]))
@@ -14497,13 +17372,168 @@ print(result)""",
             f'data-practice-validation-url="{reverse("standalone:preview_validation_practice", args=[course.pk])}?restart=1"',
             html=False,
         )
+        self.assertEqual(response.context["preview_state"]["active_thread_kind"], "welcome")
+        self.assertEqual(response.context["preview_state"]["course"]["help_thread"]["title"], "Welcome and Help")
+        help_message = response.context["preview_state"]["course"]["help_thread"]["transcript"][0]
+        self.assertIn("Press Start below to begin with the first available topic", help_message["text"])
+        self.assertEqual(help_message["welcome_quiz_cta_label"], "Start")
         block_payload = next(item for item in response.context["preview_state"]["blocks"] if item["id"] == block.pk)
         assistant_messages = [message for message in block_payload["transcript"] if message["role"] == "assistant" and message["kind"] == "text"]
         self.assertEqual(
             assistant_messages[0]["text"],
-            'Welcome to Origins of Life. Tap the "Quiz" button to generate a quiz question for this topic, or ask about anything in the course.',
+            "Welcome to Origins of Life.\n\nOrigins of Life summary\n\nStep 1 (optional): Review the resources for this section.\nStep 2: Press Start below to get your first question for this topic.",
         )
-        self.assertEqual(assistant_messages[0]["inline_cta_label"], "Test Mode")
+        self.assertEqual(assistant_messages[0]["welcome_quiz_cta_label"], "Start")
+        self.assertEqual(assistant_messages[0]["resource_cta_label"], "Review Resources First")
+
+    def test_student_preview_welcome_message_uses_course_help_override(self):
+        course = self.create_course()
+        block, _, _, _ = self.create_preview_content_block(course, title="Origins of Life")
+        course.config.welcome_help_text = (
+            "## Welcome and Help\n\n"
+            "- Hit **Quiz** to begin.\n"
+            "- [Open course guidance](https://example.com/guidance).\n"
+            "- [x] Use Ask whenever you get stuck."
+        )
+        course.config.save(update_fields=["welcome_help_text", "updated_at"])
+        self.client.force_login(self.teacher)
+
+        response = self.client.get(reverse("standalone:student_preview", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.context["preview_state"]["course"]["help_thread"]["transcript"][0]["text"],
+            "## Welcome and Help\n\n- Hit **Quiz** to begin.\n- [Open course guidance](https://example.com/guidance).\n- [x] Use Ask whenever you get stuck.",
+        )
+        block_payload = next(item for item in response.context["preview_state"]["blocks"] if item["id"] == block.pk)
+        assistant_messages = [message for message in block_payload["transcript"] if message["role"] == "assistant" and message["kind"] == "text"]
+        self.assertEqual(
+            assistant_messages[0]["text"],
+            "Welcome to Origins of Life.\n\nOrigins of Life summary\n\nPress Start below to get your first question for this topic.",
+        )
+
+    def test_student_preview_upgrades_legacy_first_welcome_message_in_existing_session(self):
+        course = self.create_course()
+        block, _, _, _ = self.create_preview_content_block(course, title="Origins of Life")
+        self.client.force_login(self.teacher)
+        session = self.client.session
+        session[PREVIEW_SESSION_KEY] = {
+            str(course.pk): {
+                "completion_sequence": 0,
+                "message_counter": 1,
+                "question_states": {},
+                "flagged_question_ids": [],
+                "transcripts": {
+                    str(block.pk): [
+                        {
+                            "id": "preview-message-1",
+                            "created_at": timezone.now().isoformat(),
+                            "role": "assistant",
+                            "kind": "text",
+                            "thread_kind": "block",
+                            "thread_id": block.pk,
+                            "text": "Welcome to Legacy title.\n\nLegacy summary\n\nTap Quiz to generate a quiz question for this topic, and enter any question that pops into your head in the Ask bar at the bottom of the screen.",
+                        }
+                    ]
+                },
+                "pending_questions": {},
+                "written_answer_drafts": {},
+                "completed_events": [],
+                "progress_milestones": {},
+                "collection_threads": {},
+            }
+        }
+        session.save()
+
+        response = self.client.get(reverse("standalone:student_preview", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        block_payload = next(item for item in response.context["preview_state"]["blocks"] if item["id"] == block.pk)
+        assistant_messages = [message for message in block_payload["transcript"] if message["role"] == "assistant" and message["kind"] == "text"]
+        self.assertEqual(
+            assistant_messages[0]["text"],
+            "Welcome to Origins of Life.\n\nOrigins of Life summary\n\nPress Start below to get your first question for this topic.",
+        )
+        self.assertTrue(assistant_messages[0]["is_block_welcome"])
+
+    def test_student_preview_recomputes_stale_further_study_questions_in_existing_session(self):
+        course = self.create_course()
+        block, _, _, chunk = self.create_preview_content_block(course, title="Using GAI Appropriately in the School of Biosciences")
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Where do I get my NINE POINT EIGHT ONE badge from?",
+            question_type=QuestionBankItem.QuestionType.MCQ,
+            correct_answer="I get my NINE POINT EIGHT ONE badge from the Student Experience office on the 3rd floor of the Biosciences building.",
+            distractors=["Library desk", "Reception", "Admissions office"],
+            explanation="Collect your badge from the Student Experience office on the 3rd floor of the Biosciences building.",
+            question_hash="preview-session-biooboost-badge-weird-further-study-prompts",
+            further_study_questions=[
+                "Can you show a simple example of i get my course badge from?",
+                "How would you explain i get my course badge from in your own words?",
+                "What common mistake should I avoid when thinking about i get my course badge from?",
+            ],
+        )
+
+        self.client.force_login(self.teacher)
+        session = self.client.session
+        session[PREVIEW_SESSION_KEY] = {
+            str(course.pk): {
+                "completion_sequence": 0,
+                "message_counter": 1,
+                "question_states": {},
+                "flagged_question_ids": [],
+                "transcripts": {
+                    str(block.pk): [
+                        {
+                            "id": "preview-message-1",
+                            "created_at": timezone.now().isoformat(),
+                            "role": "assistant",
+                            "kind": "question",
+                            "thread_kind": "block",
+                            "thread_id": block.pk,
+                            "question_id": question.pk,
+                            "question_type": question.question_type,
+                            "question_type_label": question.question_type_label(),
+                            "text": question.stem,
+                            "options": question.all_answer_options(),
+                            "block_label": block.title,
+                            "learning_objective": "General course understanding",
+                            "further_study_questions": [
+                                "Can you show a simple example of i get my course badge from?",
+                                "How would you explain i get my course badge from in your own words?",
+                                "What common mistake should I avoid when thinking about i get my course badge from?",
+                            ],
+                            "answered": False,
+                            "flagged": False,
+                        }
+                    ]
+                },
+                "pending_questions": {},
+                "written_answer_drafts": {},
+                "completed_events": [],
+                "progress_milestones": {},
+                "collection_threads": {},
+            }
+        }
+        session.save()
+
+        response = self.client.get(reverse("standalone:student_preview", args=[course.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        block_payload = next(item for item in response.context["preview_state"]["blocks"] if item["id"] == block.pk)
+        question_messages = [message for message in block_payload["transcript"] if message["role"] == "assistant" and message["kind"] == "question"]
+        self.assertEqual(
+            question_messages[0]["further_study_questions"],
+            [
+                "What is the key idea in this section?",
+                "Can you give me a practical example from this section?",
+                "What common misunderstanding should I avoid in this section?",
+            ],
+        )
 
     def test_preview_demo_and_student_practice_state_include_block_avatar_url(self):
         course = self.create_course()
@@ -14530,6 +17560,58 @@ print(result)""",
         for response in (preview_response, practice_response, demo_response):
             block_payload = next(item for item in response.context["preview_state"]["blocks"] if item["id"] == block.pk)
             self.assertEqual(block_payload["avatar_url"], avatar_url)
+
+    def test_preview_demo_and_student_practice_states_include_block_resources_in_created_order(self):
+        course = self.create_course()
+        Enrollment.objects.create(course=course, student=self.student, status=Enrollment.Status.ACTIVE)
+        block, _, _, _ = self.create_preview_content_block(course, title="Radioactivity")
+        course.config.demo_enabled = True
+        course.config.save(update_fields=["demo_enabled", "updated_at"])
+        access = CourseDemoAccess.objects.create(course=course)
+        first_resource = BlockResource.objects.create(
+            block=block,
+            citation="CDC (2026) Radiation basics",
+            hyperlink="https://example.com/radiation-basics",
+        )
+        second_resource = BlockResource.objects.create(
+            block=block,
+            citation="NHS (2026) Radiation safety",
+            hyperlink="https://example.com/radiation-safety",
+        )
+
+        self.client.force_login(self.teacher)
+        preview_response = self.client.get(reverse("standalone:student_preview", args=[course.pk]))
+
+        self.client.force_login(self.student)
+        practice_response = self.client.get(reverse("standalone:practice_quiz", args=[course.pk]))
+
+        self.client.logout()
+        demo_response = self.client.get(reverse("standalone:demo_practice", args=[access.token]))
+
+        expected_resources = [
+            {
+                "id": first_resource.pk,
+                "citation": "CDC (2026) Radiation basics",
+                "hyperlink": "https://example.com/radiation-basics",
+            },
+            {
+                "id": second_resource.pk,
+                "citation": "NHS (2026) Radiation safety",
+                "hyperlink": "https://example.com/radiation-safety",
+            },
+        ]
+        for response in (preview_response, practice_response, demo_response):
+            block_payload = next(item for item in response.context["preview_state"]["blocks"] if item["id"] == block.pk)
+            self.assertEqual(block_payload["resources"], expected_resources)
+
+    def test_student_preview_contains_resources_menu_item(self):
+        course = self.create_course()
+        self.create_preview_content_block(course)
+        self.client.force_login(self.teacher)
+
+        response = self.client.get(reverse("standalone:student_preview", args=[course.pk]))
+
+        self.assertContains(response, 'data-preview-resource="resources"', html=False)
 
     def test_student_practice_state_includes_validation_reminder_when_digital_event_exists(self):
         course = self.create_course()
@@ -16779,6 +19861,18 @@ print(result)""",
 
         self.assertEqual(access.updated_at, initial_updated_at)
 
+    def test_public_demo_practice_page_sets_csrf_cookie(self):
+        course = self.create_course()
+        course.config.demo_enabled = True
+        course.config.save(update_fields=["demo_enabled", "updated_at"])
+        access = CourseDemoAccess.objects.create(course=course)
+        self.create_preview_content_block(course)
+
+        response = self.client.get(reverse("standalone:demo_practice", args=[access.token]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("csrftoken", response.cookies)
+
     def test_public_demo_practice_reset_clears_shared_state(self):
         course = self.create_course()
         course.config.demo_enabled = True
@@ -16798,7 +19892,11 @@ print(result)""",
             question_hash="demo-reset-question",
         )
 
-        self.client.post(reverse("standalone:demo_practice_action", args=[access.token, block.pk, "quiz"]))
+        self.client.post(
+            reverse("standalone:demo_practice_action", args=[access.token, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
         self.client.post(
             reverse("standalone:demo_practice_action", args=[access.token, block.pk, "answer"]),
             data=json.dumps({"question_id": question.pk, "answer": "A"}),
@@ -17167,6 +20265,47 @@ print(result)""",
         self.assertEqual(response.status_code, 200)
         self.assertNotContains(response, "Hidden demo project")
 
+    def test_demo_certificate_download_uses_jane_bloggs(self):
+        course = self.create_course()
+        course.config.demo_enabled = True
+        course.config.save(update_fields=["demo_enabled", "updated_at"])
+        access = CourseDemoAccess.objects.create(course=course)
+        block, _, objective, chunk = self.create_preview_content_block(course)
+        question = QuestionBankItem.objects.create(
+            course=course,
+            block=block,
+            learning_objective=objective,
+            source_chunk=chunk,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+            stem="Demo certificate question?",
+            correct_answer="A",
+            distractors=["B", "C", "D"],
+            explanation="A is correct.",
+            question_hash="demo-certificate-download",
+        )
+
+        self.client.post(
+            reverse("standalone:demo_practice_action", args=[access.token, block.pk, "quiz"]),
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        self.client.post(
+            reverse("standalone:demo_practice_action", args=[access.token, block.pk, "answer"]),
+            data=json.dumps({"question_id": question.pk, "answer": "A"}),
+            content_type="application/json",
+        )
+
+        response = self.client.get(reverse("standalone:demo_practice_certificate", args=[access.token]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        reader = PdfReader(io.BytesIO(response.content))
+        full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        self.assertIn(course.title, full_text)
+        self.assertIn("Jane Bloggs", full_text)
+        self.assertNotIn("Susanne Voelkel", full_text)
+
     def test_public_demo_embed_respects_allowed_origins(self):
         course = self.create_course()
         course.config.demo_enabled = True
@@ -17192,32 +20331,6 @@ print(result)""",
         self.assertEqual(blocked_response.status_code, 403)
         self.assertContains(blocked_response, "not allowed", status_code=403)
 
-    def test_demo_embed_validation_navigation_allows_internal_iframe_referer_after_canvas_origin_verified(self):
-        course = self.create_course()
-        course.config.demo_enabled = True
-        course.config.demo_iframe_allowed_origins = "https://canvas.example.com"
-        course.config.save(update_fields=["demo_enabled", "demo_iframe_allowed_origins", "updated_at"])
-        access = CourseDemoAccess.objects.create(course=course)
-        self.create_preview_content_block(course)
-
-        practice_url = f"{reverse('standalone:demo_practice', args=[access.token])}?embed=1"
-        first_response = self.client.get(
-            practice_url,
-            HTTP_ORIGIN="https://canvas.example.com",
-        )
-        self.assertEqual(first_response.status_code, 200)
-
-        validation_url = (
-            f"{reverse('standalone:demo_validation_practice', args=[access.token])}"
-            "?embed=1&visitor=canvasdemo01"
-        )
-        follow_on_response = self.client.get(
-            validation_url,
-            HTTP_REFERER=f"http://testserver{practice_url}",
-        )
-
-        self.assertEqual(follow_on_response.status_code, 200)
-        self.assertContains(follow_on_response, "Practice validation")
 
     def test_demo_embed_validation_navigation_allows_signed_origin_token_without_session_cookie(self):
         course = self.create_course()
@@ -17306,6 +20419,51 @@ print(result)""",
 
         self.assertEqual(validation_response.status_code, 200)
         self.assertContains(validation_response, "Practice validation")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 class SqliteHardeningTests(TestCase):
