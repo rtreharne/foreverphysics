@@ -134,7 +134,7 @@ class SettingsConfigurationTests(TestCase):
         self.assertIsNotNone(spec)
         self.assertIsNotNone(spec.loader)
 
-        with patch.dict(os.environ, {"MEDIA_ROOT": "/tmp/ninepointeightone-media-test"}, clear=False):
+        with patch.dict(os.environ, {"MEDIA_ROOT": "/tmp/foreverphysics-media-test"}, clear=False):
             spec.loader.exec_module(module)
 
-        self.assertEqual(module.MEDIA_ROOT, "/tmp/ninepointeightone-media-test")
+        self.assertEqual(module.MEDIA_ROOT, "/tmp/foreverphysics-media-test")

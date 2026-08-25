@@ -1184,7 +1184,7 @@ def _certificate_download_filename(course: Course) -> str:
     slug = re.sub(r"[^A-Za-z0-9]+", "-", str(course.title or "")).strip("-").lower()
     if not slug:
         slug = f"course-{course.pk}"
-    return f"ninepointeightone-certificate-{slug}.pdf"
+    return f"foreverphysics-certificate-{slug}.pdf"
 
 
 def _pdf_download_response(pdf_bytes: bytes, *, filename: str) -> HttpResponse:
@@ -5009,7 +5009,7 @@ def student_practice_certificate(request: HttpRequest, course_id: int) -> HttpRe
     preview_state = serialize_student_practice_state(enrollment)
     if not _certificate_eligible(preview_state):
         return HttpResponse(
-            "Complete every counted course block to unlock the NINE POINT EIGHT ONE certificate.",
+            "Complete every counted course block to unlock the ForeverPhysics certificate.",
             status=403,
         )
     learner_name = (

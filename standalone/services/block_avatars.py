@@ -77,7 +77,7 @@ def _block_avatar_prompt(block: CourseBlock) -> str:
         "Use a transparent background.",
         "Avoid photorealism and avoid complex detail.",
         "Prefer crisp, friendly, high-contrast educational illustration with clean edges.",
-        "Optimize the palette so it stands out on a mint or green interface background.",
+        "Optimize the palette so it stands out on a pale blue interface background.",
         "Use brighter light tones, warmer highlights, and stronger dark outlines instead of relying on soft blue-on-teal contrast.",
         "Avoid soft outer glow, atmospheric haze, or low-contrast shading around the icon.",
         "",

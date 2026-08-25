@@ -301,11 +301,11 @@ class CourseConfigForm(forms.ModelForm):
         )
         self.fields["auto_generate_next_question_after_feedback"].label = "Automatically generate next question after feedback"
         self.fields["auto_generate_next_question_after_feedback"].help_text = (
-            "If enabled, NINE POINT EIGHT ONE automatically queues the next question after feedback instead of waiting for the learner to press New Question."
+            "If enabled, ForeverPhysics automatically queues the next question after feedback instead of waiting for the learner to press New Question."
         )
         self.fields["auto_next_question_wait_mean_seconds"].label = "Average wait before next question (seconds)"
         self.fields["auto_next_question_wait_mean_seconds"].help_text = (
-            "Mean wait time before the next question appears. NINE POINT EIGHT ONE samples the actual delay from a normal distribution centred on this value. Use 0 for immediate advance."
+            "Mean wait time before the next question appears. ForeverPhysics samples the actual delay from a normal distribution centred on this value. Use 0 for immediate advance."
         )
         self.fields["auto_next_question_wait_mean_seconds"].widget.attrs.update(
             {
@@ -328,12 +328,12 @@ class CourseConfigForm(forms.ModelForm):
         _apply_question_setting_field_attributes(self.fields)
         self.fields["welcome_help_text"].label = "Welcome and help message"
         self.fields["welcome_help_text"].help_text = (
-            "Optional. This becomes the permanent first chat message shown to students. Markdown is supported. Leave blank to use the default NINE POINT EIGHT ONE guidance."
+            "Optional. This becomes the permanent first chat message shown to students. Markdown is supported. Leave blank to use the default ForeverPhysics guidance."
         )
         self.fields["welcome_help_text"].widget = forms.Textarea(
             attrs={
                 "rows": 9,
-                "placeholder": "Add course-specific guidance for how students should use this NINE POINT EIGHT ONE chat.",
+                "placeholder": "Add course-specific guidance for how students should use this ForeverPhysics chat.",
             }
         )
         self.fields["practice_weight"].help_text = "Weighting of practice relative to validation in the overall course score."

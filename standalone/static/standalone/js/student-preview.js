@@ -136,7 +136,7 @@ if (previewRoot && previewDataNode) {
   const projectAnswerDraftsById = {};
   const maqSelectionsByQuestionId = {};
   const pageAwaySentKeys = new Set();
-  const pageAwayQueueStorageKey = "ninepointeightone:page-away-events";
+  const pageAwayQueueStorageKey = "foreverphysics:page-away-events";
   const waqDraftDebounceMs = 650;
   const sidebarSelectionPreviewMs = 2000;
   const previewDateFormatter = new Intl.DateTimeFormat("en-GB", {

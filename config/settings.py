@@ -205,7 +205,7 @@ CHAT_MAX_HISTORY_ITEMS = int(os.getenv("CHAT_MAX_HISTORY_ITEMS", "6"))
 CHAT_MAX_HISTORY_MESSAGE_LENGTH = int(os.getenv("CHAT_MAX_HISTORY_MESSAGE_LENGTH", "300"))
 
 EMAIL_BACKEND = os.getenv("EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend")
-DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "no-reply@ninepointeightone.local")
+DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "no-reply@foreverphysics.local")
 
 STANDALONE_ENABLE_MAGIC_LINKS = env_bool("STANDALONE_ENABLE_MAGIC_LINKS", True)
 STANDALONE_ENABLE_SELF_ENROL = env_bool("STANDALONE_ENABLE_SELF_ENROL", True)

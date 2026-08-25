@@ -103,7 +103,7 @@ DEFAULT_WELCOME_HELP_MESSAGE = (
     "2. Answer the question that appears to begin building coverage for that topic.\n"
     '3. Use the "Ask" bar whenever you want clarification or extra help.\n\n'
     "As you continue:\n"
-    "- Once the green bar at the top of the chat is full, you've covered all of this section's learning objectives.\n"
+    "- Once the blue bar at the top of the chat is full, you've covered all of this section's learning objectives.\n"
     "- If you answer a question incorrectly, don't worry. You'll get another chance to answer it again.\n"
     "- Once all counted sections are complete, you will be able to download your course certificate."
 )

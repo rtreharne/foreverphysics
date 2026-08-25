@@ -2486,7 +2486,7 @@ select {
   background: #111111 !important;
 }
 
-/* NINE POINT EIGHT ONE rebrand layer */
+/* ForeverPhysics rebrand layer */
 
 :root {
   --brand-black: #111111;
@@ -2697,4 +2697,20 @@ h4,
   .app-brand-logo .logo-line {
     font-size: 0.68rem;
   }
+}
+
+/* ForeverPhysics wordmark */
+.app-brand-wordmark,
+.app-footer-brand {
+  color: #1f6fd1;
+  font-weight: 800;
+}
+
+.app-brand-wordmark {
+  font-size: clamp(1.05rem, 2vw, 1.35rem);
+  letter-spacing: -0.02em;
+}
+
+.app-brand:hover .app-brand-wordmark {
+  color: #155cb0;
 }

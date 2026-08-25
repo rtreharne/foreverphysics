@@ -13,11 +13,11 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
 
-CERTIFICATE_FONT = "NinePointEightOneCertificateRegular"
-CERTIFICATE_FONT_BOLD = "NinePointEightOneCertificateBold"
-CERTIFICATE_FONT_ITALIC = "NinePointEightOneCertificateItalic"
+CERTIFICATE_FONT = "ForeverPhysicsCertificateRegular"
+CERTIFICATE_FONT_BOLD = "ForeverPhysicsCertificateBold"
+CERTIFICATE_FONT_ITALIC = "ForeverPhysicsCertificateItalic"
 _ASSET_ROOT = Path(__file__).resolve().parent.parent / "static" / "standalone" / "img"
-_BACKGROUND_IMAGE_PATH = _ASSET_ROOT / "ninepointeightonebackground.png"
+_BACKGROUND_IMAGE_PATH = _ASSET_ROOT / "foreverphysicsbackground.png"
 _FONT_PATHS = {
     CERTIFICATE_FONT: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     CERTIFICATE_FONT_BOLD: "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -113,7 +113,7 @@ def build_course_certificate_pdf(
 
     _draw_centered_text(
         pdf,
-        "NINE POINT EIGHT ONE Certificate of Completion",
+        "ForeverPhysics Certificate of Completion",
         font_name=CERTIFICATE_FONT_BOLD,
         font_size=22,
         x=center_x,
@@ -122,7 +122,7 @@ def build_course_certificate_pdf(
     )
     _draw_centered_text(
         pdf,
-        str(course_title or "NINE POINT EIGHT ONE course"),
+        str(course_title or "ForeverPhysics course"),
         font_name=CERTIFICATE_FONT,
         font_size=15,
         x=center_x,
@@ -140,7 +140,7 @@ def build_course_certificate_pdf(
     )
 
     statement = (
-        f"has successfully completed {course_title or 'this NINE POINT EIGHT ONE course'} and reached full coverage "
+        f"has successfully completed {course_title or 'this ForeverPhysics course'} and reached full coverage "
         "across every counted course block."
     )
     wrapped_statement = simpleSplit(statement, CERTIFICATE_FONT, 14, panel_width - (38 * mm))

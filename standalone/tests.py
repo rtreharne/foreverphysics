@@ -4629,8 +4629,8 @@ class StandaloneFlowTests(TestCase):
     def test_app_nav_uses_brand_home_link(self):
         self.client.force_login(self.teacher)
         response = self.client.get(reverse("standalone:teacher_dashboard"))
-        self.assertContains(response, 'aria-label="NINE POINT EIGHT ONE"', html=False)
-        self.assertContains(response, "NINE POINT EIGHT ONE")
+        self.assertContains(response, 'aria-label="ForeverPhysics"', html=False)
+        self.assertContains(response, "ForeverPhysics")
         self.assertContains(response, "Logged in as: teacher@example.com")
         self.assertContains(response, "Log out")
         self.assertNotContains(response, ">Dashboard<", html=False)
@@ -4645,7 +4645,7 @@ class StandaloneFlowTests(TestCase):
 
         login_response = self.client.get(reverse("standalone:login"))
         self.assertEqual(login_response.status_code, 200)
-        self.assertContains(login_response, "NINE POINT EIGHT ONE")
+        self.assertContains(login_response, "ForeverPhysics")
 
         self.client.force_login(self.teacher)
         teacher_dashboard = self.client.get(reverse("standalone:teacher_dashboard"))
@@ -4666,18 +4666,17 @@ class StandaloneFlowTests(TestCase):
             student_dashboard,
         ):
             self.assertEqual(response.status_code, 200)
-            self.assertContains(response, "NINE POINT EIGHT ONE")
+            self.assertContains(response, "ForeverPhysics")
 
-        for response in (
-            practice_preview,
-            student_practice,
-            demo_response,
-        ):
+        for response in (practice_preview, demo_response):
             self.assertEqual(response.status_code, 200)
-            self.assertNotContains(response, 'aria-label="NINE POINT EIGHT ONE"', html=False)
+            self.assertContains(response, 'aria-label="ForeverPhysics"', html=False)
+
+        self.assertEqual(student_practice.status_code, 200)
+        self.assertNotContains(student_practice, 'aria-label="ForeverPhysics"', html=False)
 
         self.assertEqual(student_validate.status_code, 200)
-        self.assertContains(student_validate, "NINE POINT EIGHT ONE")
+        self.assertContains(student_validate, "ForeverPhysics")
 
     def test_teacher_dashboard_recreates_missing_course_config_for_legacy_course(self):
         course = self.create_course()
@@ -5270,7 +5269,7 @@ class StandaloneFlowTests(TestCase):
         self.assertIn("Absolutely do not include question marks, digits, scoreboards", prompt)
         self.assertIn("Keep the artwork simpler than a typical illustrated sticker", prompt)
         self.assertIn("Make the icon itself slightly larger on the canvas than usual", prompt)
-        self.assertIn("Optimize the palette so it stands out on a mint or green interface background.", prompt)
+        self.assertIn("Optimize the palette so it stands out on a pale blue interface background.", prompt)
         self.assertIn("Avoid soft outer glow, atmospheric haze, or low-contrast shading", prompt)
         self.assertIn("Radioactivity", prompt)
         self.assertIn("Explain alpha, beta, and gamma decay.", prompt)
@@ -9558,9 +9557,9 @@ print(result)""",
 
     def test_fallback_further_study_questions_use_section_prompts_when_focus_is_unsafe(self):
         questions = fallback_further_study_questions(
-            stem="Where do I get my NINE POINT EIGHT ONE badge from?",
+            stem="Where do I get my ForeverPhysics badge from?",
             block_title="Using GAI Appropriately in the School of Biosciences",
-            correct_answer="I get my NINE POINT EIGHT ONE badge from the Student Experience office on the 3rd floor of the Biosciences building.",
+            correct_answer="I get my ForeverPhysics badge from the Student Experience office on the 3rd floor of the Biosciences building.",
         )
 
         self.assertEqual(
@@ -9613,9 +9612,9 @@ print(result)""",
             source_chunk=chunk,
             bank_type=QuestionBankItem.BankType.PRACTICE,
             status=QuestionBankItem.Status.APPROVED,
-            stem="Where do I get my NINE POINT EIGHT ONE badge from?",
+            stem="Where do I get my ForeverPhysics badge from?",
             question_type=QuestionBankItem.QuestionType.MCQ,
-            correct_answer="I get my NINE POINT EIGHT ONE badge from the Student Experience office on the 3rd floor of the Biosciences building.",
+            correct_answer="I get my ForeverPhysics badge from the Student Experience office on the 3rd floor of the Biosciences building.",
             distractors=["Library desk", "Reception", "Admissions office"],
             explanation="Collect your badge from the Student Experience office on the 3rd floor of the Biosciences building.",
             question_hash="biooboost-badge-weird-further-study-prompts",
@@ -17465,9 +17464,9 @@ print(result)""",
             source_chunk=chunk,
             bank_type=QuestionBankItem.BankType.PRACTICE,
             status=QuestionBankItem.Status.APPROVED,
-            stem="Where do I get my NINE POINT EIGHT ONE badge from?",
+            stem="Where do I get my ForeverPhysics badge from?",
             question_type=QuestionBankItem.QuestionType.MCQ,
-            correct_answer="I get my NINE POINT EIGHT ONE badge from the Student Experience office on the 3rd floor of the Biosciences building.",
+            correct_answer="I get my ForeverPhysics badge from the Student Experience office on the 3rd floor of the Biosciences building.",
             distractors=["Library desk", "Reception", "Admissions office"],
             explanation="Collect your badge from the Student Experience office on the 3rd floor of the Biosciences building.",
             question_hash="preview-session-biooboost-badge-weird-further-study-prompts",
@@ -20102,7 +20101,7 @@ print(result)""",
             html=False,
         )
         self.assertNotContains(embed_review, 'class="app-header"', html=False)
-        self.assertNotContains(embed_review, 'aria-label="NINE POINT EIGHT ONE"', html=False)
+        self.assertNotContains(embed_review, 'aria-label="ForeverPhysics"', html=False)
 
     def test_course_detail_renders_block_project_authoring_controls(self):
         course = self.create_course()
@@ -20322,7 +20321,7 @@ print(result)""",
         self.assertIn("frame-ancestors 'self' https://canvas.example.com", allowed_response.headers["Content-Security-Policy"])
         self.assertContains(allowed_response, "app-body--embed", html=False)
         self.assertNotContains(allowed_response, 'class="app-header"', html=False)
-        self.assertNotContains(allowed_response, 'aria-label="NINE POINT EIGHT ONE"', html=False)
+        self.assertNotContains(allowed_response, 'aria-label="ForeverPhysics"', html=False)
 
         blocked_response = self.client.get(
             f"{reverse('standalone:demo_practice', args=[access.token])}?embed=1",
