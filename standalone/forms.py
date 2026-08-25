@@ -9,6 +9,7 @@ from django.utils.text import slugify
 from standalone.models import (
     BlockConfig,
     BlockProject,
+    BlockResource,
     ContentAsset,
     Course,
     CourseAllowedEmail,
@@ -49,6 +50,12 @@ def _apply_question_setting_field_attributes(fields, *, block_level: bool = Fals
         }
     )
     fields["numeric_ratio_percent"].label = "Numeric question ratio (%)"
+    fields["coverage_factor"].label = "Coverage factor"
+    fields["coverage_factor"].help_text = (
+        "Leave blank to inherit the course default."
+        if block_level
+        else "Number of correct questions each learning objective must receive before it counts as covered. Use 2 to require two correct questions per objective."
+    )
     fields["numeric_ratio_percent"].help_text = (
         "Leave blank to inherit the course default."
         if block_level
@@ -79,11 +86,11 @@ def _apply_question_setting_field_attributes(fields, *, block_level: bool = Fals
         if block_level
         else "Target percentage of newly generated questions that should use coding comprehension or debugging snippets when coding content is detected."
     )
-    fields["advanced_question_start_percent"].label = "Start MAQ/WAQ after engagement progress (%)"
+    fields["advanced_question_start_percent"].label = "Start MAQ/WAQ after coverage progress (%)"
     fields["advanced_question_start_percent"].help_text = (
         "Leave blank to inherit the course default."
         if block_level
-        else "Block progress threshold before students are asked multiple-answer or written-answer questions. Use 0 to allow them from the start."
+        else "Coverage progress threshold before students are asked multiple-answer or written-answer questions. Use 0 to allow them from the start."
     )
     fields["distractor_count"].help_text = (
         "Leave blank to inherit the course default."
@@ -93,6 +100,7 @@ def _apply_question_setting_field_attributes(fields, *, block_level: bool = Fals
 
     for name in (
         "assistant_guidance",
+        "coverage_factor",
         "distractor_count",
         "numeric_ratio_percent",
         "math_symbolic_ratio_percent",
@@ -283,6 +291,30 @@ class CourseConfigForm(forms.ModelForm):
         self.fields["demo_enabled"].help_text = (
             "Publishes a no-login student demo link for this course. Demo practice is shared across all visitors."
         )
+        self.fields["calculator_enabled"].label = "Enable calculator"
+        self.fields["calculator_enabled"].help_text = (
+            "Shows the calculator button in student practice, teacher preview, and public demo mode for this course."
+        )
+        self.fields["order_topics_by_most_recent"].label = "Order topic by most recent"
+        self.fields["order_topics_by_most_recent"].help_text = (
+            "If enabled, the chat topic list moves recently used topics to the top. Turn it off to keep topics fixed in course admin order."
+        )
+        self.fields["auto_generate_next_question_after_feedback"].label = "Automatically generate next question after feedback"
+        self.fields["auto_generate_next_question_after_feedback"].help_text = (
+            "If enabled, NINE POINT EIGHT ONE automatically queues the next question after feedback instead of waiting for the learner to press New Question."
+        )
+        self.fields["auto_next_question_wait_mean_seconds"].label = "Average wait before next question (seconds)"
+        self.fields["auto_next_question_wait_mean_seconds"].help_text = (
+            "Mean wait time before the next question appears. NINE POINT EIGHT ONE samples the actual delay from a normal distribution centred on this value. Use 0 for immediate advance."
+        )
+        self.fields["auto_next_question_wait_mean_seconds"].widget.attrs.update(
+            {
+                "min": "0",
+                "max": "300",
+                "step": "0.1",
+                "placeholder": "5.0",
+            }
+        )
         self.fields["demo_iframe_allowed_origins"].label = "Allowed iframe origins"
         self.fields["demo_iframe_allowed_origins"].help_text = (
             "Optional. Enter exact origins such as https://yourinstitution.instructure.com, separated by commas or new lines."
@@ -294,26 +326,27 @@ class CourseConfigForm(forms.ModelForm):
             }
         )
         _apply_question_setting_field_attributes(self.fields)
+        self.fields["welcome_help_text"].label = "Welcome and help message"
+        self.fields["welcome_help_text"].help_text = (
+            "Optional. This becomes the permanent first chat message shown to students. Markdown is supported. Leave blank to use the default NINE POINT EIGHT ONE guidance."
+        )
+        self.fields["welcome_help_text"].widget = forms.Textarea(
+            attrs={
+                "rows": 9,
+                "placeholder": "Add course-specific guidance for how students should use this NINE POINT EIGHT ONE chat.",
+            }
+        )
         self.fields["practice_weight"].help_text = "Weighting of practice relative to validation in the overall course score."
         self.fields["validation_weight"].help_text = (
             "Weighting of validation relative to practice in the overall course score."
-        )
-        self.fields["allow_pre_engagement"].label = "Allow pre-engagement before release"
-        self.fields["allow_pre_engagement"].help_text = (
-            "If enabled, students can practise unreleased blocks early. "
-            "Any answers submitted before the block release date receive full engagement credit."
-        )
-        self.fields["engagement_half_life_days"].label = "Engagement half-life (days)"
-        self.fields["engagement_half_life_days"].help_text = (
-            "Optional. Engagement decays exponentially from each block release date. "
-            "After one half-life, an answered question counts for 50%; after two, 25%. "
-            "Leave blank to measure engagement by completed questions only."
         )
         self.fields["revalidation_attempts"].help_text = "Number of additional validation attempts permitted after the first."
         self.fields["show_validation_feedback_immediately"].label = "Release validation feedback immediately"
         self.fields["show_validation_feedback_immediately"].help_text = (
             "If enabled, students can review validation feedback as soon as they submit."
         )
+        self.fields.pop("allow_pre_engagement", None)
+        self.fields.pop("engagement_half_life_days", None)
         self.fields.pop("mastery_weight", None)
         self.fields.pop("coverage_weight", None)
         self.fields.pop("engagement_weight", None)
@@ -342,6 +375,10 @@ class CourseConfigForm(forms.ModelForm):
 
     def clean_assistant_guidance(self):
         return sanitize_assistant_guidance(self.cleaned_data.get("assistant_guidance", ""))
+
+    def clean_welcome_help_text(self):
+        value = str(self.cleaned_data.get("welcome_help_text", "") or "")
+        return value.replace("\r\n", "\n").strip()
 
     def clean_demo_iframe_allowed_origins(self):
         return normalize_demo_iframe_origins(self.cleaned_data.get("demo_iframe_allowed_origins", ""))
@@ -435,6 +472,16 @@ class MultipleFileField(forms.FileField):
 
 class CourseBlockForm(forms.ModelForm):
     file = MultipleFileField(label="Files", required=False)
+    assistant_guidance = forms.CharField(
+        label="Additional prompts",
+        required=False,
+        widget=forms.Textarea(
+            attrs={
+                "rows": 4,
+                "placeholder": "Optional extra steering for this block.",
+            }
+        ),
+    )
 
     class Meta:
         model = CourseBlock
@@ -442,10 +489,14 @@ class CourseBlockForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.order_fields(["title", "available_from", "assistant_guidance", "file"])
         self.fields["available_from"].initial = timezone.localdate()
         self.fields["available_from"].required = False
         self.fields["available_from"].help_text = "MCQs for this block will only be generated and shown to students from this date."
         self.fields["available_from"].widget = forms.DateInput(attrs={"type": "date"})
+        self.fields["assistant_guidance"].help_text = (
+            "Optional. Add extra prompts for this block's summary, learning objectives, questions, and chat."
+        )
         self.fields["file"].widget.attrs.update(
             {
                 "class": "upload-native-input",
@@ -465,6 +516,9 @@ class CourseBlockForm(forms.ModelForm):
     def clean_available_from(self):
         return self.cleaned_data.get("available_from") or timezone.localdate()
 
+    def clean_assistant_guidance(self):
+        return sanitize_assistant_guidance(self.cleaned_data.get("assistant_guidance", ""))
+
     def save_assets(self, block, uploaded_by):
         assets = []
         for uploaded_file in self.cleaned_data.get("file", []):
@@ -479,6 +533,14 @@ class CourseBlockForm(forms.ModelForm):
             )
             assets.append(asset)
         return assets
+
+    def save_block_config(self, block):
+        config, _ = BlockConfig.objects.get_or_create(block=block)
+        guidance = self.cleaned_data.get("assistant_guidance", "")
+        if config.assistant_guidance != guidance:
+            config.assistant_guidance = guidance
+            config.save(update_fields=["assistant_guidance", "updated_at"])
+        return config
 
 
 class CourseBlockCollectionForm(forms.ModelForm):
@@ -561,6 +623,7 @@ class BlockConfigForm(forms.ModelForm):
         model = BlockConfig
         fields = [
             "assistant_guidance",
+            "coverage_factor",
             "distractor_count",
             "numeric_ratio_percent",
             "math_symbolic_ratio_percent",
@@ -581,26 +644,6 @@ class BlockConfigForm(forms.ModelForm):
 
     def clean_assistant_guidance(self):
         return sanitize_assistant_guidance(self.cleaned_data.get("assistant_guidance", ""))
-
-
-class BlockConfigTargetQuestionCountInlineForm(forms.ModelForm):
-    class Meta:
-        model = BlockConfig
-        fields = ["target_question_count"]
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.fields["target_question_count"].label = "Engagement target"
-
-    def clean_target_question_count(self):
-        value = self.cleaned_data["target_question_count"]
-        if value is None:
-            raise forms.ValidationError("Please enter an engagement target.")
-        if value < 1:
-            raise forms.ValidationError("Engagement target must be at least 1 question.")
-        return value
-
-
 class BlockProjectCreateForm(forms.ModelForm):
     class Meta:
         model = BlockProject
@@ -731,6 +774,38 @@ class LearningObjectiveGuidanceInlineForm(forms.ModelForm):
 
     def clean_assistant_guidance(self):
         return sanitize_assistant_guidance(self.cleaned_data.get("assistant_guidance", ""))
+
+
+class BlockResourceForm(forms.ModelForm):
+    class Meta:
+        model = BlockResource
+        fields = ["citation", "hyperlink"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["citation"].widget.attrs.update(
+            {
+                "placeholder": "E.g. UNESCO (2024) AI in education guidance",
+            }
+        )
+        self.fields["hyperlink"].widget.attrs.update(
+            {
+                "placeholder": "https://example.com/resource",
+                "inputmode": "url",
+            }
+        )
+
+    def clean_citation(self):
+        citation = str(self.cleaned_data.get("citation") or "").strip()
+        if not citation:
+            raise forms.ValidationError("Please enter a citation.")
+        return citation
+
+    def clean_hyperlink(self):
+        hyperlink = str(self.cleaned_data.get("hyperlink") or "").strip()
+        if not hyperlink:
+            raise forms.ValidationError("Please enter a hyperlink.")
+        return hyperlink
 
 
 class ContentAssetForm(forms.Form):

@@ -27,6 +27,29 @@ def env_str(name: str, default: str = "") -> str:
     return value or default
 
 
+def _latest_tree_mtime_version(*relative_dirs: str) -> str:
+    latest_mtime_ns = 0
+    for relative_dir in relative_dirs:
+        root = BASE_DIR / relative_dir
+        if not root.exists():
+            continue
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            try:
+                latest_mtime_ns = max(latest_mtime_ns, path.stat().st_mtime_ns)
+            except OSError:
+                continue
+    return str(latest_mtime_ns or 1)
+
+
+def default_static_asset_version() -> str:
+    configured = env_str("STATIC_ASSET_VERSION", "")
+    if configured:
+        return configured
+    return _latest_tree_mtime_version("standalone/static", "website/static")
+
+
 def env_int(name: str, default: int) -> int:
     value = os.getenv(name)
     if value is None:
@@ -128,7 +151,7 @@ USE_TZ = True
 
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
-STATIC_ASSET_VERSION = env_str("STATIC_ASSET_VERSION", "20260711b")
+STATIC_ASSET_VERSION = default_static_asset_version()
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
     "staticfiles": {
@@ -169,6 +192,7 @@ OPENAI_NUMERIC_MODEL = env_str("OPENAI_NUMERIC_MODEL", OPENAI_MODEL)
 OPENAI_NUMERIC_FEEDBACK_REGEN_MODEL = env_str("OPENAI_NUMERIC_FEEDBACK_REGEN_MODEL", "gpt-4.1")
 OPENAI_EMBEDDING_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
 OPENAI_BLOCK_AVATAR_MODEL = env_str("OPENAI_BLOCK_AVATAR_MODEL", "gpt-image-1.5")
+BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED = env_bool("BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED", False)
 PREVIEW_WAQ_OPENAI_DRAFT_ENABLED = env_bool("PREVIEW_WAQ_OPENAI_DRAFT_ENABLED", False)
 CELERY_BROKER_URL = env_str("CELERY_BROKER_URL", "")
 CELERY_RESULT_BACKEND = env_str("CELERY_RESULT_BACKEND", CELERY_BROKER_URL)

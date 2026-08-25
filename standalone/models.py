@@ -3,6 +3,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from django.conf import settings
+from django.contrib.auth.hashers import check_password, is_password_usable, make_password
 from django.contrib.auth.models import AbstractUser
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
@@ -113,8 +114,13 @@ class CourseConfig(TimeStampedModel):
     self_enrol_enabled = models.BooleanField(default=True)
     self_enrol_domain = models.CharField(max_length=255, blank=True)
     demo_enabled = models.BooleanField(default=False)
+    calculator_enabled = models.BooleanField(default=True)
+    order_topics_by_most_recent = models.BooleanField(default=True)
+    auto_generate_next_question_after_feedback = models.BooleanField(default=False)
+    auto_next_question_wait_mean_seconds = models.FloatField(default=5.0, validators=[MinValueValidator(0.0), MaxValueValidator(300.0)])
     demo_iframe_allowed_origins = models.TextField(blank=True)
     assistant_guidance = models.TextField(blank=True)
+    welcome_help_text = models.TextField(blank=True)
     practice_weight = models.PositiveSmallIntegerField(default=80, validators=[MinValueValidator(0), MaxValueValidator(100)])
     validation_weight = models.PositiveSmallIntegerField(default=20, validators=[MinValueValidator(0), MaxValueValidator(100)])
     mastery_weight = models.PositiveSmallIntegerField(default=40, validators=[MinValueValidator(0), MaxValueValidator(100)])
@@ -127,6 +133,7 @@ class CourseConfig(TimeStampedModel):
         validators=[MinValueValidator(1), MaxValueValidator(3650)],
     )
     distractor_count = models.PositiveSmallIntegerField(default=3, validators=[MinValueValidator(1), MaxValueValidator(5)])
+    coverage_factor = models.PositiveSmallIntegerField(default=1, validators=[MinValueValidator(1)])
     numeric_ratio_percent = models.PositiveSmallIntegerField(default=0, validators=[MinValueValidator(0), MaxValueValidator(100)])
     math_symbolic_ratio_percent = models.PositiveSmallIntegerField(default=0, validators=[MinValueValidator(0), MaxValueValidator(100)])
     maq_ratio_percent = models.PositiveSmallIntegerField(default=20, validators=[MinValueValidator(0), MaxValueValidator(100)])
@@ -182,6 +189,18 @@ class CourseMagicLink(TimeStampedModel):
     @property
     def is_expired(self) -> bool:
         return timezone.now() >= self.expires_at
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 class CourseDemoAccess(TimeStampedModel):
@@ -354,6 +373,10 @@ class CourseBlock(TimeStampedModel):
         return self._resolved_numeric_override("distractor_count", "distractor_count")
 
     @property
+    def practice_coverage_factor(self) -> int:
+        return self._resolved_numeric_override("coverage_factor", "coverage_factor")
+
+    @property
     def question_numeric_ratio_percent(self) -> int:
         return self._resolved_numeric_override("numeric_ratio_percent", "numeric_ratio_percent")
 
@@ -418,6 +441,11 @@ class BlockConfig(TimeStampedModel):
     release_date = models.DateTimeField(null=True, blank=True)
     target_question_count = models.PositiveSmallIntegerField(default=20)
     assistant_guidance = models.TextField(blank=True)
+    coverage_factor = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+    )
     distractor_count = models.PositiveSmallIntegerField(
         null=True,
         blank=True,
@@ -496,6 +524,18 @@ class LearningObjective(TimeStampedModel):
 
     def __str__(self) -> str:
         return f"{self.code}: {self.text[:60]}"
+
+
+class BlockResource(TimeStampedModel):
+    block = models.ForeignKey(CourseBlock, on_delete=models.CASCADE, related_name="resources")
+    citation = models.CharField(max_length=500)
+    hyperlink = models.URLField(max_length=1000)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+
+    def __str__(self) -> str:
+        return self.citation
 
 
 class LearningObjectiveCorrection(TimeStampedModel):
@@ -695,6 +735,7 @@ class QuestionBankItem(TimeStampedModel):
         DRAFT = "draft", "Draft"
         APPROVED = "approved", "Approved"
         FLAGGED = "flagged", "Flagged"
+        ARCHIVED = "archived", "Archived"
 
     course = models.ForeignKey(Course, on_delete=models.CASCADE, related_name="question_bank_items")
     block = models.ForeignKey(CourseBlock, on_delete=models.CASCADE, related_name="question_bank_items")
@@ -708,6 +749,9 @@ class QuestionBankItem(TimeStampedModel):
     source_chunk = models.ForeignKey(ContentChunk, on_delete=models.SET_NULL, null=True, blank=True, related_name="question_bank_items")
     bank_type = models.CharField(max_length=20, choices=BankType.choices)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT)
+    archived_from_status = models.CharField(max_length=20, blank=True)
+    objective_text_snapshot = models.TextField(blank=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
     linked_question = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="linked_from")
     stem = models.TextField()
     question_type = models.CharField(max_length=20, choices=QuestionType.choices, default=QuestionType.MCQ)
@@ -895,6 +939,33 @@ class PracticeMessage(TimeStampedModel):
 
     def __str__(self) -> str:
         return f"{self.kind} message for {self.enrollment}"
+
+
+class AnonymousCourseFeedbackResponse(TimeStampedModel):
+    class PromptType(models.TextChoices):
+        LIKERT = "likert", "Likert"
+        WAQ = "waq", "Written answer"
+
+    course = models.ForeignKey(Course, on_delete=models.CASCADE, related_name="anonymous_feedback_responses")
+    prompt_key = models.CharField(max_length=80)
+    prompt_order = models.PositiveSmallIntegerField()
+    prompt_type = models.CharField(max_length=20, choices=PromptType.choices)
+    prompt_text_snapshot = models.TextField()
+    likert_value = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(5)],
+    )
+    text_response = models.TextField(blank=True)
+    skipped = models.BooleanField(default=False)
+    flow_version = models.CharField(max_length=40, default="course-feedback-v1")
+    submitted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-submitted_at", "-pk"]
+
+    def __str__(self) -> str:
+        return f"Anonymous feedback for {self.course} prompt {self.prompt_key}"
 
 
 class BlockProject(TimeStampedModel):

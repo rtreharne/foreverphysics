@@ -1,10 +1,10 @@
 from decimal import Decimal
 
+from django.db.models import Count
 from django.utils import timezone
 
-from standalone.models import Enrollment, PracticeAttempt, PracticeAttemptQuestion
-from standalone.services.preview import _engagement_metrics_from_answer_dates
-from standalone.services.practice_scoring import combine_block_practice_metrics
+from standalone.models import Enrollment, PracticeAttempt, PracticeAttemptQuestion, PracticeMessage
+from standalone.services.practice_scoring import combine_block_practice_metrics, coverage_progress_snapshot
 
 
 def _decimal_percent(value: float) -> Decimal:
@@ -39,6 +39,14 @@ def enrollment_practice_metrics_snapshot(enrollment: Enrollment) -> dict:
             "weights": {},
         }
 
+    coverage_excluded_attempt_question_ids = set(
+        PracticeMessage.objects.filter(
+            enrollment=enrollment,
+            kind="feedback",
+            attempt_question_id__isnull=False,
+            payload__coverage_eligible=False,
+        ).values_list("attempt_question_id", flat=True)
+    )
     block_scores = []
     for block in metric_blocks:
         answers = PracticeAttemptQuestion.objects.filter(
@@ -46,27 +54,31 @@ def enrollment_practice_metrics_snapshot(enrollment: Enrollment) -> dict:
             attempt__attempt_type=PracticeAttempt.AttemptType.PRACTICE,
             question__block=block,
         ).select_related("question")
+        coverage_answers = answers.exclude(pk__in=coverage_excluded_attempt_question_ids)
         completed_count = answers.count()
         correct_count = answers.filter(is_correct=True).count()
-        total_objectives = block.learning_objectives.count()
-        covered_objectives = answers.filter(
-            is_correct=True,
-            question__learning_objective__isnull=False,
-        ).values("question__learning_objective_id").distinct().count()
-        target_question_count = max(1, block.preview_target_question_count)
-        engagement_metrics = _engagement_metrics_from_answer_dates(
-            course,
-            block,
-            [answer.created_at.date() for answer in answers],
-            target_question_count=target_question_count,
+        coverage_snapshot = coverage_progress_snapshot(
+            {
+                int(row["question__learning_objective_id"]): int(row["total"] or 0)
+                for row in coverage_answers.filter(
+                    is_correct=True,
+                    question__learning_objective__isnull=False,
+                )
+                .values("question__learning_objective_id")
+                .annotate(total=Count("pk"))
+            },
+            {
+                objective.pk: block.practice_coverage_factor
+                for objective in block.learning_objectives.all()
+            },
         )
         block_scores.append(
             {
                 "block": block,
                 "metrics": {
                     "mastery": correct_count * 100 / completed_count if completed_count else 0.0,
-                    "coverage": covered_objectives * 100 / total_objectives if total_objectives else 0.0,
-                    "engagement": float(engagement_metrics["engagement"]),
+                    "coverage": float(coverage_snapshot["coverage"]),
+                    "engagement": 0.0,
                 },
             }
         )
@@ -83,7 +95,7 @@ def refresh_enrollment_metrics(enrollment: Enrollment) -> None:
     snapshot = enrollment_practice_metrics_snapshot(enrollment)
     mastery = _decimal_percent(snapshot["mastery"])
     coverage = _decimal_percent(snapshot["coverage"])
-    engagement = _decimal_percent(snapshot["engagement"])
+    engagement = _decimal_percent(0.0)
 
     enrollment.mastery_score = mastery
     enrollment.coverage_score = coverage

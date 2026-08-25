@@ -89,14 +89,14 @@ def _practice_question_queryset(course: Course):
     return QuestionBankItem.objects.filter(
         course=course,
         bank_type=QuestionBankItem.BankType.PRACTICE,
-    )
+    ).exclude(status=QuestionBankItem.Status.ARCHIVED)
 
 
 def _validation_question_queryset(course: Course):
     return QuestionBankItem.objects.filter(
         course=course,
         bank_type=QuestionBankItem.BankType.VALIDATION,
-    )
+    ).exclude(status=QuestionBankItem.Status.ARCHIVED)
 
 
 def practice_bank_count(course: Course) -> int:

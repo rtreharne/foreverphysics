@@ -77,6 +77,15 @@ OBJECTIVE_MATCH_STOPWORDS = {
     "there",
     "which",
 }
+QUESTION_FOCUS_STOPWORDS = OBJECTIVE_MATCH_STOPWORDS | {
+    "analyse",
+    "analyze",
+    "apply",
+    "compare",
+    "contrast",
+    "evaluate",
+    "interpret",
+}
 
 QUESTION_TYPE_GENERATION_PRIORITY = {
     QuestionBankItem.QuestionType.NUM: 0,
@@ -125,9 +134,35 @@ STUDY_FOCUS_ACTION_VERBS = (
     "explore",
     "define",
     "apply",
+    "use",
+    "using",
     "relate",
     "connect",
     "infer",
+)
+STUDY_FOCUS_TRAILING_PREPOSITIONS = {
+    "about",
+    "across",
+    "after",
+    "around",
+    "as",
+    "at",
+    "between",
+    "by",
+    "for",
+    "from",
+    "in",
+    "into",
+    "of",
+    "on",
+    "through",
+    "to",
+    "with",
+}
+STUDY_FOCUS_CLAUSE_RE = re.compile(
+    r"^(?:i|you|we|they|he|she|it)\s+"
+    r"(?:am|are|is|was|were|have|has|had|can|could|should|would|will|may|might|do|does|did|get|gets|got|need|needs|needed|want|wants|wanted|collect|collects|collected)\b",
+    re.IGNORECASE,
 )
 
 
@@ -296,6 +331,52 @@ def _keyword_set(text: str) -> set[str]:
         for token in re.findall(r"[a-z0-9]+", text.lower())
         if len(token) >= 4 and token not in OBJECTIVE_MATCH_STOPWORDS
     }
+
+
+def _question_focus_terms(text: str) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", str(text or "").lower())
+        if len(token) >= 4 and token not in QUESTION_FOCUS_STOPWORDS
+    }
+
+
+def _question_focus_bundle(chunk: ContentChunk, objective: LearningObjective | None) -> dict[str, list[str]]:
+    chunk_terms = _question_focus_terms(chunk.text)
+    if objective is None:
+        base_terms = sorted(list(chunk_terms))[:8]
+        return {
+            "target_terms": base_terms,
+            "supporting_terms": base_terms,
+            "excluded_terms": [],
+        }
+
+    objective_terms = _question_focus_terms(objective.text)
+    shared_terms = sorted(objective_terms & chunk_terms)
+    supporting_terms = sorted((objective_terms | chunk_terms) - set(shared_terms))
+    sibling_terms: set[str] = set()
+    for sibling in objective.block.learning_objectives.exclude(pk=objective.pk):
+        sibling_terms.update(_question_focus_terms(sibling.text))
+    excluded_terms = sorted(term for term in sibling_terms if term not in objective_terms)[:8]
+    if not shared_terms:
+        shared_terms = sorted(list(objective_terms))[:8]
+    return {
+        "target_terms": shared_terms[:8],
+        "supporting_terms": supporting_terms[:8],
+        "excluded_terms": excluded_terms,
+    }
+
+
+def _question_focus_bundle_prompt(chunk: ContentChunk, objective: LearningObjective | None) -> str:
+    bundle = _question_focus_bundle(chunk, objective)
+    lines = [
+        "Question focus bundle:",
+        f"- target concepts: {', '.join(bundle['target_terms']) or 'use the learning objective wording directly'}",
+        f"- supporting context: {', '.join(bundle['supporting_terms']) or 'use the most relevant chunk details only'}",
+    ]
+    if bundle["excluded_terms"]:
+        lines.append(f"- avoid drifting into nearby themes: {', '.join(bundle['excluded_terms'])}")
+    return "\n".join(lines)
 
 
 def _normalize_coding_language(language: str) -> str:
@@ -807,6 +888,29 @@ def _single_answer_length_signal_error(correct_answer: str, distractors: list[st
     return ""
 
 
+def _single_answer_unique_longest_signal_error(correct_answer: str, distractors: list[str]) -> str:
+    if not correct_answer or not distractors:
+        return ""
+    correct_chars, correct_words = _option_length_profile(correct_answer)
+    distractor_profiles = [_option_length_profile(distractor) for distractor in distractors if str(distractor).strip()]
+    if not distractor_profiles:
+        return ""
+
+    distractor_char_lengths = [profile[0] for profile in distractor_profiles]
+    distractor_word_lengths = [profile[1] for profile in distractor_profiles]
+    longest_distractor_chars = max(distractor_char_lengths)
+    longest_distractor_words = max(distractor_word_lengths)
+
+    if correct_chars <= longest_distractor_chars or correct_words <= longest_distractor_words:
+        return ""
+
+    char_gap = correct_chars - longest_distractor_chars
+    word_gap = correct_words - longest_distractor_words
+    if char_gap >= 8 or word_gap >= 2:
+        return "Single-answer payload makes the correct answer the uniquely longest option."
+    return ""
+
+
 def _single_answer_specificity_signal_error(correct_answer: str, distractors: list[str]) -> str:
     if not correct_answer or not distractors:
         return ""
@@ -860,6 +964,7 @@ def _single_answer_specificity_signal_error(correct_answer: str, distractors: li
 def _single_answer_option_balance_error(correct_answer: str, distractors: list[str]) -> str:
     return (
         _single_answer_length_signal_error(correct_answer, distractors)
+        or _single_answer_unique_longest_signal_error(correct_answer, distractors)
         or _single_answer_specificity_signal_error(correct_answer, distractors)
     )
 
@@ -1026,6 +1131,7 @@ def _objective_alignment_error(
     objective: LearningObjective | None,
     explanation: str = "",
     chunk_text: str = "",
+    block: CourseBlock | None = None,
 ) -> str:
     if objective is None:
         return ""
@@ -1052,6 +1158,25 @@ def _objective_alignment_error(
         if chunk_overlap >= required_overlap:
             return ""
         return "Generated question does not stay aligned with the target learning objective."
+    sibling_block = block or getattr(objective, "block", None)
+    if sibling_block is not None:
+        max_sibling_overlap = 0
+        for sibling in sibling_block.learning_objectives.exclude(pk=objective.pk):
+            max_sibling_overlap = max(max_sibling_overlap, _keywords_overlap_count(_keyword_set(sibling.text), question_tokens))
+        if max_sibling_overlap >= overlap and overlap <= 2:
+            return "Generated question is too broad and overlaps sibling learning objectives."
+    return ""
+
+
+def _maq_requires_scenario_error(stem: str) -> str:
+    lowered = re.sub(r"\s+", " ", str(stem or "").strip().lower())
+    if not lowered:
+        return "MAQ payload must include a meaningful scenario."
+    if not re.search(
+        r"\b(?:when|during|after|while|given|scenario|case|student|patient|team|class|lab|experiment|investigation|example|situation|teacher|researcher|observes|notices|decides|plans|uses)\b",
+        lowered,
+    ):
+        return "MAQ payload must be scenario-based rather than a generic checklist."
     return ""
 
 
@@ -1204,6 +1329,19 @@ def _normalize_further_study_questions(items, *, limit: int = FURTHER_STUDY_QUES
     return normalized
 
 
+def _is_suspicious_study_focus(text: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip(" ?.!:-")
+    if not cleaned:
+        return True
+    lowered = cleaned.lower()
+    if STUDY_FOCUS_CLAUSE_RE.search(lowered):
+        return True
+    words = lowered.split()
+    if words and words[-1] in STUDY_FOCUS_TRAILING_PREPOSITIONS:
+        return True
+    return False
+
+
 def _is_weird_study_question(text: str) -> bool:
     lowered = str(text or "").lower()
     action_verbs = "|".join(STUDY_FOCUS_ACTION_VERBS)
@@ -1214,7 +1352,9 @@ def _is_weird_study_question(text: str) -> bool:
         r"\bin your own\?$",
         r"\b[a-z]\?$",
     )
-    return any(re.search(pattern, lowered) for pattern in weird_patterns)
+    if any(re.search(pattern, lowered) for pattern in weird_patterns):
+        return True
+    return _is_suspicious_study_focus(_focus_phrase_from_text(text))
 
 
 def _usable_further_study_questions(items, *, limit: int = FURTHER_STUDY_QUESTION_COUNT) -> list[str]:
@@ -1267,34 +1407,76 @@ def _focus_phrase_from_text(text: str) -> str:
     cleaned = cleaned.strip(" ?.!:-")
     if not cleaned:
         return ""
+    if _is_suspicious_study_focus(cleaned):
+        return ""
     if len(cleaned) > 110:
         truncated = re.split(r"[,;:]\s+", cleaned, maxsplit=1)[0].strip(" ?.!:-")
         if len(truncated) >= 24:
             cleaned = truncated
+    if _is_suspicious_study_focus(cleaned):
+        return ""
     return cleaned[0].lower() + cleaned[1:]
+
+
+def _select_further_study_focus(
+    *,
+    stem: str = "",
+    objective_text: str = "",
+    block_title: str = "",
+    chunk_text: str = "",
+    correct_answer: str = "",
+    explanation: str = "",
+) -> tuple[str, str]:
+    focus_candidates = (
+        ("objective", objective_text),
+        ("stem", stem),
+        ("block", block_title),
+        ("explanation", explanation),
+        ("answer", correct_answer),
+        ("chunk", chunk_text.split(".")[0] if chunk_text else ""),
+    )
+    for source, candidate in focus_candidates:
+        focus = _focus_phrase_from_text(candidate)
+        if focus:
+            return source, focus
+    return "generic", "this idea"
+
+
+def _fallback_further_study_prompt_set(focus: str, *, focus_source: str) -> list[str]:
+    if focus_source in {"block", "chunk", "generic"}:
+        return [
+            "What is the key idea in this section?",
+            "Can you give me a practical example from this section?",
+            "What common misunderstanding should I avoid in this section?",
+            "How does this section connect to the bigger picture?",
+        ]
+    return [
+        f"What would a simple example of {focus} look like in practice?",
+        f"What is the key idea behind {focus} in plain language?",
+        f"What is a common mistake to avoid when applying {focus}?",
+        f"How does {focus} connect to the bigger picture?",
+    ]
 
 
 def fallback_further_study_questions(
     *,
     stem: str = "",
     objective_text: str = "",
+    block_title: str = "",
     chunk_text: str = "",
     correct_answer: str = "",
+    explanation: str = "",
     limit: int = FURTHER_STUDY_QUESTION_COUNT,
 ) -> list[str]:
-    focus = (
-        _focus_phrase_from_text(objective_text)
-        or _focus_phrase_from_text(stem)
-        or _focus_phrase_from_text(correct_answer)
-        or _focus_phrase_from_text(chunk_text.split(".")[0] if chunk_text else "")
-        or "this idea"
+    focus_source, focus = _select_further_study_focus(
+        stem=stem,
+        objective_text=objective_text,
+        block_title=block_title,
+        chunk_text=chunk_text,
+        correct_answer=correct_answer,
+        explanation=explanation,
     )
-    questions = [
-        f"Can you show a simple example of {focus}?",
-        f"How would you explain {focus} in your own words?",
-        f"What common mistake should I avoid when thinking about {focus}?",
-        f"Why does {focus} matter?",
-    ]
+    questions = _fallback_further_study_prompt_set(focus, focus_source=focus_source)
     return _usable_further_study_questions(questions, limit=limit) or _normalize_further_study_questions(questions, limit=limit)
 
 
@@ -1302,8 +1484,10 @@ def further_study_questions_for_question(question: QuestionBankItem) -> list[str
     return _usable_further_study_questions(question.further_study_questions) or fallback_further_study_questions(
         stem=question.stem,
         objective_text=(question.learning_objective.text if question.learning_objective else ""),
+        block_title=(question.block.title if question.block_id else ""),
         chunk_text=(question.source_chunk.text if question.source_chunk else ""),
         correct_answer=question.correct_answer,
+        explanation=question.explanation,
     )
 
 
@@ -1316,19 +1500,13 @@ def further_study_questions_for_chat(
     limit: int = FURTHER_STUDY_QUESTION_COUNT,
 ) -> list[str]:
     objective_focus = " ".join(str(text or "").strip() for text in (objective_texts or []) if str(text or "").strip())
-    focus = (
-        _focus_phrase_from_text(question)
-        or _focus_phrase_from_text(objective_focus)
-        or _focus_phrase_from_text(block_title)
-        or _focus_phrase_from_text(answer)
-        or "this idea"
+    focus_source, focus = _select_further_study_focus(
+        stem=question,
+        objective_text=objective_focus,
+        block_title=block_title,
+        correct_answer=answer,
     )
-    questions = [
-        f"Can you show a simple example of {focus}?",
-        f"How would you explain {focus} in your own words?",
-        f"What common mistake should I avoid when thinking about {focus}?",
-        f"How does {focus} connect to the bigger picture?",
-    ]
+    questions = _fallback_further_study_prompt_set(focus, focus_source=focus_source)
     return _usable_further_study_questions(questions, limit=limit) or _normalize_further_study_questions(questions, limit=limit)
 
 
@@ -2049,6 +2227,39 @@ def _generate_question_pair_for_question_type(
         last_generation_error = "objective not numeric-eligible"
     if question_type != QuestionBankItem.QuestionType.NUM and generation_attempts >= MAX_STANDARD_GENERATION_ATTEMPTS and not last_generation_error:
         last_generation_error = "Generation stopped after too many rejected attempts."
+    if question_type != QuestionBankItem.QuestionType.NUM:
+        for chunk in candidate_chunks[: min(len(candidate_chunks), 3)]:
+            try:
+                generation_attempts += 1
+                coding_signal = coding_signals.get(chunk.pk) if (coding_generation_due and question_type != QuestionBankItem.QuestionType.NUM) else None
+                payload, effective_question_type, expected_coding_language = _payload_for_generation_attempt(
+                    chunk,
+                    None,
+                    distractor_count,
+                    question_type,
+                    coding_signal=coding_signal,
+                    avoid_question_angles=_recent_question_avoidance_notes(block, question_type),
+                    question_variant_index=question_type_chunk_counts.get(chunk.pk, 0),
+                )
+                practice, validation = _create_question_pair(
+                    course=course,
+                    block=block,
+                    chunk=chunk,
+                    objective=None,
+                    question_type=effective_question_type,
+                    payload=payload,
+                    existing_hashes=existing_hashes,
+                    expected_coding_language=expected_coding_language,
+                    relax_similarity_checks=relax_similarity_checks,
+                )
+            except QuestionGenerationUnavailableError:
+                raise
+            except (ValueError, OpenAIError) as exc:
+                last_generation_error = str(exc)
+                _trace_generation_rejection(block, question_type, last_generation_error, chunk=chunk, objective=None)
+                continue
+            if practice is not None and validation is not None:
+                return practice, validation, ""
     return None, None, last_generation_error
 
 
@@ -2062,6 +2273,7 @@ def _payload_for_generation_attempt(
     avoid_question_angles: list[str] | None = None,
     question_variant_index: int = 0,
 ) -> tuple[dict, str, str]:
+    focus_bundle_prompt = _question_focus_bundle_prompt(chunk, objective)
     if question_type == QuestionBankItem.QuestionType.NUM:
         payload = _numeric_question_payload(
             chunk,
@@ -2135,6 +2347,7 @@ def _payload_for_generation_attempt(
                     question_type,
                     coding_signal,
                     avoid_question_angles=avoid_question_angles,
+                    focus_bundle_prompt=focus_bundle_prompt,
                 )
                 if _is_source_dependent_question_stem(str(payload.get("stem", ""))):
                     raise ValueError("Question stem depends on source/meta phrasing.")
@@ -2169,6 +2382,7 @@ def _payload_for_generation_attempt(
             distractor_count,
             question_type,
             avoid_question_angles=avoid_question_angles,
+            focus_bundle_prompt=focus_bundle_prompt,
         )
         if _is_source_dependent_question_stem(str(payload.get("stem", ""))):
             raise ValueError("Question stem depends on source/meta phrasing.")
@@ -2276,6 +2490,22 @@ def _question_candidate_schema(question_type: str, distractor_count: int) -> dic
     }
 
 
+def _distractor_refresh_schema(distractor_count: int) -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "distractors": {
+                "type": "array",
+                "minItems": distractor_count,
+                "maxItems": distractor_count,
+                "items": {"type": "string", "minLength": 1},
+            },
+        },
+        "required": ["distractors"],
+    }
+
+
 def _coding_question_candidate_schema(question_type: str, distractor_count: int, language: str) -> dict:
     schema = _question_candidate_schema(question_type, distractor_count)
     schema["properties"].update(
@@ -2304,6 +2534,7 @@ def _openai_question_payload(
     question_type: str,
     *,
     avoid_question_angles: list[str] | None = None,
+    focus_bundle_prompt: str = "",
 ) -> dict:
     client = OpenAI(api_key=settings.OPENAI_API_KEY)
     objective_text = objective.text if objective else "this block"
@@ -2337,6 +2568,7 @@ Rules:
 - {"written_answer_keywords must be an array of 3 to 6 short concept phrases or key terms needed for a strong answer" if is_waq else f"use exactly {distractor_count} distractors"}
 - {"do not return distractors for a written-answer question" if is_waq else "distractors must be plausible and distinct from the correct answer(s)"}
 - {"n/a" if is_waq else "keep all answer options similar in length, specificity, and qualification; do not make the correct answer obviously identifiable because it is the longest, most detailed, or only multi-clause option"}
+- {"n/a" if is_waq else "unless the concept genuinely requires otherwise, include at least one distractor comparable in length to the correct answer; do not make the correct answer the unique longest option"}
 - {"n/a" if is_waq else "keep each answer option concise: usually one clause or short sentence fragment, roughly 5 to 16 words unless the concept genuinely requires slightly more"}
 - {"n/a" if is_waq else "each answer option must be a direct substantive claim, not commentary about whether another option is relevant, partial, plausible, or complete"}
 - {"n/a" if is_waq else "do not make all distractors start with the same stock opener such as Because, It, This, or The unless the correct answer uses the same opener and comparable phrasing"}
@@ -2344,9 +2576,14 @@ Rules:
 - further_study_questions should invite deeper understanding, examples, comparison, application, or common mistakes when helpful
 - each further_study_questions item must be phrased as a question a student could click to ask next
 - prioritise a genuinely different question angle from recent questions when possible{avoidance_prompt}
+{"- for MAQ only: make the stem scenario-based using a short concrete vignette, case, experiment, decision, or applied situation" if is_maq else ""}
+{"- for MAQ only: do not return a generic checklist stem such as \"Which statements are true about ...\" without concrete scenario context" if is_maq else ""}
+{"- for MAQ only: each answer option must be a claim, action, interpretation, or judgement about that scenario" if is_maq else ""}
 
 Learning objective:
 {objective_text}
+
+{focus_bundle_prompt}
 
 Source text:
 {chunk.text}
@@ -2380,6 +2617,7 @@ def _openai_coding_question_payload(
     coding_signal: dict[str, str],
     *,
     avoid_question_angles: list[str] | None = None,
+    focus_bundle_prompt: str = "",
 ) -> dict:
     client = OpenAI(api_key=settings.OPENAI_API_KEY)
     objective_text = objective.text if objective else "programming understanding"
@@ -2421,13 +2659,17 @@ Rules:
 - {"do not return distractors for a written-answer question" if is_waq else "distractors must be plausible and distinct from the correct answer(s)"}
 - {"the written-answer prompt should ask the student to interpret the code or identify the key issue in their own words" if is_waq else "the answer choices should test misconceptions about scope, indexing, mutation, return values, control flow, or API semantics where appropriate"}
 - {"n/a" if is_waq else "keep all answer options similar in length, specificity, and qualification; do not make the correct answer obviously identifiable because it is the longest, most detailed, or only multi-clause option"}
+- {"n/a" if is_waq else "unless the concept genuinely requires otherwise, include at least one distractor comparable in length to the correct answer; do not make the correct answer the unique longest option"}
 - {"n/a" if is_waq else "keep each answer option concise: usually one clause or short sentence fragment, roughly 5 to 16 words unless the concept genuinely requires slightly more"}
 - {"n/a" if is_waq else "each answer option must be a direct substantive claim about the code, not commentary about whether another option is relevant, partial, plausible, or complete"}
 - {"n/a" if is_waq else "do not make all distractors start with the same stock opener such as Because, It, This, or The unless the correct answer uses the same opener and comparable phrasing"}
 - further_study_questions must be an array of exactly 3 concise student-facing follow-up questions{avoidance_prompt}
+{"- for MAQ only: make the stem scenario-based using the code context, such as a debugging case, execution situation, or applied programming decision" if is_maq else ""}
 
 Learning objective:
 {objective_text}
+
+{focus_bundle_prompt}
 
 Detected snippet:
 ```{language}
@@ -2476,6 +2718,113 @@ def _parse_question_payload(raw_output: str) -> dict:
         return json.loads(object_match.group(0))
 
     raise ValueError("OpenAI did not return parseable JSON for question generation.")
+
+
+def regenerate_single_answer_distractors(question: QuestionBankItem, *, max_attempts: int = 4) -> list[str]:
+    if getattr(question, "question_type", "") != QuestionBankItem.QuestionType.MCQ:
+        raise ValueError("Distractor regeneration only supports stored single-answer MCQs.")
+    if getattr(question, "is_numerical", False) or getattr(question, "is_coding_question", False):
+        raise ValueError("Distractor regeneration does not support numeric or coding MCQs.")
+
+    correct_answer = str(getattr(question, "correct_answer", "") or "").strip()
+    current_distractors = [
+        str(distractor).strip()
+        for distractor in getattr(question, "distractors", []) or []
+        if str(distractor).strip()
+    ]
+    distractor_count = len(current_distractors) or max(1, int(question.block.question_distractor_count()))
+    if not correct_answer or not distractor_count:
+        raise ValueError("Stored MCQ must include a correct answer and distractors before rebalancing.")
+
+    objective = getattr(question, "learning_objective", None)
+    objective_text = str(
+        getattr(objective, "text", "")
+        or getattr(question, "objective_text_snapshot", "")
+        or question.block.title
+        or "this block"
+    ).strip()
+    source_text = ""
+    source_chunk = getattr(question, "source_chunk", None)
+    if source_chunk is not None:
+        source_text = str(getattr(source_chunk, "text", "") or "").strip()
+    if not source_text:
+        source_text = str(getattr(question.block, "summary", "") or "").strip()
+    if not source_text:
+        source_text = str(getattr(question, "stem", "") or "").strip()
+
+    teacher_guidance = build_generation_guidance_prompt(question.course, block=question.block, objective=objective)
+    client = OpenAI(api_key=settings.OPENAI_API_KEY)
+    last_error = "OpenAI did not return usable distractors."
+
+    for _attempt in range(max(1, int(max_attempts or 0))):
+        prompt = f"""
+Revise the distractors for this stored single-answer MCQ.
+
+Keep the stem and the correct answer exactly as written. Return strict JSON with one key: distractors.
+
+Rules:
+- return exactly {distractor_count} distractors
+- keep every distractor plausible, direct, and grounded in the same topic as the correct answer
+- keep the answer options parallel in tone, specificity, and qualification
+- do not make the correct answer the unique longest option
+- ensure at least one distractor is as long as or slightly longer than the correct answer when natural
+- keep distractor length close to the correct answer: aim for roughly the same word count and overall phrasing length
+- do not use meta-commentary about whether an option is plausible, partial, or complete
+- do not make every distractor share the same opening word or opening phrase unless the correct answer matches that pattern too
+- avoid repeating the current distractors verbatim if they contribute to the length bias
+- keep answer options concise: usually one clause or short sentence fragment
+
+Learning objective:
+{objective_text}
+
+Stem:
+{question.stem}
+
+Correct answer:
+{correct_answer}
+
+Current distractors to improve:
+{chr(10).join(f"- {distractor}" for distractor in current_distractors)}
+
+Source text:
+{source_text}
+
+{teacher_guidance}
+""".strip()
+        response = client.responses.create(
+            model=settings.OPENAI_QUESTION_MODEL,
+            input=[
+                {"role": "system", "content": [{"type": "input_text", "text": "Return only valid JSON."}]},
+                {"role": "user", "content": [{"type": "input_text", "text": prompt}]},
+            ],
+            text={
+                "format": {
+                    "type": "json_schema",
+                    "name": "mcq_distractor_refresh",
+                    "strict": True,
+                    "schema": _distractor_refresh_schema(distractor_count),
+                }
+            },
+        )
+        payload = _parse_question_payload((getattr(response, "output_text", "") or "").strip())
+        distractors = [
+            distractor
+            for distractor in _normalize_answer_list(payload.get("distractors"))
+            if distractor != correct_answer
+        ][:distractor_count]
+        if len(distractors) != distractor_count:
+            last_error = "OpenAI returned the wrong number of distractors."
+            continue
+        balance_error = (
+            _single_answer_option_balance_error(correct_answer, distractors)
+            or _single_answer_style_signal_error(correct_answer, distractors)
+        )
+        if balance_error:
+            last_error = balance_error
+            continue
+        return distractors
+
+    raise ValueError(last_error)
 
 
 def _released_objectives_by_block(
@@ -2975,6 +3324,9 @@ def _normalize_generated_payload(
         if len(correct_answers) < 2:
             raise ValueError("MAQ payload must contain at least two correct answers.")
         written_answer_keywords = []
+        maq_scenario_error = _maq_requires_scenario_error(stem)
+        if maq_scenario_error:
+            raise ValueError(maq_scenario_error)
 
     if normalized_type == QuestionBankItem.QuestionType.NUM:
         if len(distractors) != distractor_count:
@@ -3126,6 +3478,7 @@ def _create_question_pair(
             objective=objective,
             explanation=normalized_payload["explanation"],
             chunk_text=chunk.text,
+            block=block,
         )
     if objective_alignment_error:
         raise ValueError(objective_alignment_error)
