@@ -1,0 +1,154 @@
+{% extends "standalone/base.html" %}
+{% block title %}Feedback summary | {{ course.title }}{% endblock %}
+{% block app_nav_links %}
+  <a href="{% url 'standalone:course_detail' course.pk %}">Course</a>
+  <a href="{% url 'standalone:teacher_dashboard' %}">Dashboard</a>
+{% endblock %}
+{% block app_nav_menu_actions %}
+  <a class="button secondary app-nav-menu-action" href="{% url 'standalone:course_detail' course.pk %}">Course</a>
+  <a class="button secondary app-nav-menu-action" href="{% url 'standalone:teacher_dashboard' %}">Dashboard</a>
+{% endblock %}
+{% block content %}
+<section class="workspace-page">
+  <div class="workspace-hero course-hero">
+    <div class="course-hero-overview">
+      <div class="workspace-hero-copy">
+        <h1>Feedback summary</h1>
+        <p class="lead">{{ course.title }}</p>
+        <div class="course-hero-meta" aria-label="Feedback summary">
+          <span>{{ overview.started_count }} started</span>
+          <span>{{ overview.completed_count }} completed</span>
+          <span>{{ overview.total_response_count }} prompt responses</span>
+          <span>Anonymous export</span>
+        </div>
+      </div>
+      <div class="course-hero-side">
+        <div class="practice-average-panel course-practice-average-panel" aria-label="Feedback export note">
+          <p class="practice-average-label">Anonymous feedback</p>
+          <div class="block-chip-row">
+            <span class="block-chip">{{ overview.written_response_count }} written comments</span>
+            {% if overview.latest_response_at %}
+              <span class="block-chip">Latest {{ overview.latest_response_at|date:"d M Y, H:i" }}</span>
+            {% else %}
+              <span class="block-chip">No responses yet</span>
+            {% endif %}
+          </div>
+          <p class="course-setting-help">Feedback is stored anonymously, so the CSV export contains prompt-level rows without student identifiers.</p>
+        </div>
+        <div class="workspace-actions course-primary-actions">
+          <a class="button" href="{% url 'standalone:course_feedback_export' course.pk %}">Download CSV</a>
+          <a class="button secondary" href="{% url 'standalone:course_detail' course.pk %}">Back to course</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="course-section-card" aria-labelledby="feedback-overview-heading">
+    <div class="section-head compact course-section-head">
+      <div>
+        <h2 id="feedback-overview-heading">Overview</h2>
+      </div>
+      <div class="course-section-actions">
+        {% if overview.overall_usefulness_average is not None %}
+          <span class="block-chip">Usefulness {{ overview.overall_usefulness_average|floatformat:2 }}/5</span>
+        {% endif %}
+        {% if overview.started_count %}
+          <span class="block-chip">Completion {{ overview.completion_rate|floatformat:1 }}%</span>
+        {% endif %}
+      </div>
+    </div>
+    <div class="course-section-content">
+      <div class="course-settings-grid">
+        <article class="course-setting-cell">
+          <span class="practice-average-label">Responses started</span>
+          <strong>{{ overview.started_count }}</strong>
+          <p class="course-setting-help">Count of first-prompt responses recorded for this course.</p>
+        </article>
+        <article class="course-setting-cell">
+          <span class="practice-average-label">Completed flows</span>
+          <strong>{{ overview.completed_count }}</strong>
+          <p class="course-setting-help">Count of final-prompt responses recorded for this course.</p>
+        </article>
+        <article class="course-setting-cell">
+          <span class="practice-average-label">Completion rate</span>
+          <strong>{{ overview.completion_rate|floatformat:1 }}%</strong>
+          <p class="course-setting-help">Completed flows divided by started flows.</p>
+        </article>
+        <article class="course-setting-cell">
+          <span class="practice-average-label">Written comments</span>
+          <strong>{{ overview.written_response_count }}</strong>
+          <p class="course-setting-help">Non-skipped written responses across the open feedback prompts.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="course-section-card" aria-labelledby="feedback-ratings-heading">
+    <div class="section-head compact course-section-head">
+      <div>
+        <h2 id="feedback-ratings-heading">Rating prompts</h2>
+      </div>
+    </div>
+    <div class="course-section-content">
+      <div class="course-settings-matrix">
+        {% for item in likert_prompt_summaries %}
+          <article class="course-settings-group">
+            <div class="course-settings-group-head">
+              <h3>{{ item.prompt.text }}</h3>
+              {% if item.rating_count %}
+                <p>{{ item.rating_count }} rating{{ item.rating_count|pluralize }} recorded. Average {{ item.average_score|floatformat:2 }}/5.</p>
+              {% else %}
+                <p>No ratings recorded for this prompt yet.</p>
+              {% endif %}
+            </div>
+            <div class="block-chip-row" aria-label="Rating distribution">
+              {% for option in item.distribution %}
+                <span class="block-chip">{{ option.value }}: {{ option.count }}</span>
+              {% endfor %}
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+    </div>
+  </section>
+
+  <section class="course-section-card" aria-labelledby="feedback-comments-heading">
+    <div class="section-head compact course-section-head">
+      <div>
+        <h2 id="feedback-comments-heading">Written responses</h2>
+      </div>
+    </div>
+    <div class="course-section-content">
+      <div class="course-settings-matrix">
+        {% for item in written_prompt_summaries %}
+          <article class="course-settings-group">
+            <div class="course-settings-group-head">
+              <h3>{{ item.prompt.text }}</h3>
+              <p>
+                {{ item.text_response_count }} comment{{ item.text_response_count|pluralize }}
+                {% if item.skipped_count %} · {{ item.skipped_count }} skipped{% endif %}
+              </p>
+            </div>
+            {% if item.written_responses %}
+              <div class="course-settings-grid">
+                {% for written_response in item.written_responses %}
+                  <article class="course-setting-cell course-setting-cell--full">
+                    <div class="feedback-comment-copy">{{ written_response.text|linebreaksbr }}</div>
+                    <div class="block-chip-row">
+                      <span class="block-chip">{{ written_response.submitted_at|date:"d M Y, H:i" }}</span>
+                    </div>
+                  </article>
+                {% endfor %}
+              </div>
+            {% else %}
+              <div class="empty-state">
+                <p>No written comments recorded for this prompt yet.</p>
+              </div>
+            {% endif %}
+          </article>
+        {% endfor %}
+      </div>
+    </div>
+  </section>
+</section>
+{% endblock %}

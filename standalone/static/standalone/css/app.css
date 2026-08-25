@@ -1962,6 +1962,12 @@ button.button[disabled] {
   margin-top: 0.85rem;
 }
 
+.feedback-comment-copy {
+  color: var(--ink);
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
 .course-hero-meta span {
   display: inline-flex;
   align-items: center;
@@ -2037,7 +2043,7 @@ button.button[disabled] {
   place-items: center;
   width: 2rem;
   height: 2rem;
-  padding: 0.2rem;
+  padding: 0.12rem;
   border-radius: 999px;
   overflow: hidden;
   background: linear-gradient(135deg, #3989e9, #7ec1ff);
@@ -2049,6 +2055,7 @@ button.button[disabled] {
   width: 100%;
   height: 100%;
   object-fit: contain;
+  filter: drop-shadow(0 0.08rem 0.16rem rgba(10, 67, 54, 0.16));
 }
 
 .course-block-avatar-label {
@@ -2184,6 +2191,25 @@ button.button[disabled] {
 }
 
 .block-inline-actions .button {
+  width: 100%;
+}
+
+.resource-form-stack {
+  margin-top: 0.9rem;
+}
+
+.resource-editor-card {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.resource-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.resource-editor-actions .button {
   width: 100%;
 }
 
@@ -2454,11 +2480,6 @@ select {
     0 0 0 6px rgba(0, 0, 0, 0.55) !important;
 }
 
-.regeneration-progress,
-[class*="progress"] {
-  background: #d8d8d8 !important;
-  border-color: #b8b8b8 !important;
-}
 
 .regeneration-progress span,
 [class*="progress"] > span {

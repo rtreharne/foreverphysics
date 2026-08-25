@@ -87,6 +87,7 @@
         </div>
         <div class="workspace-actions course-primary-actions">
           <a class="button" href="{% url 'standalone:student_preview' course.pk %}">Student preview</a>
+          <a class="button secondary" href="{% url 'standalone:course_feedback_summary' course.pk %}">Feedback summary</a>
           <a class="button secondary" href="#course-settings-content" data-open-block-target="course-settings-content">Settings</a>
         </div>
       </div>
@@ -119,6 +120,12 @@
             <p>Control how students can join and which domains are allowed.</p>
           </div>
           <div class="course-settings-grid">
+            <div class="course-setting-cell course-setting-cell--full" data-course-config-row data-course-config-field="{{ course_config_form.welcome_help_text.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'welcome_help_text' %}">
+              <label class="course-setting-label" for="{{ course_config_form.welcome_help_text.id_for_label }}">{{ course_config_form.welcome_help_text.label }}</label>
+              {{ course_config_form.welcome_help_text }}
+              <p class="course-setting-help">{{ course_config_form.welcome_help_text.help_text }}</p>
+              <p class="course-setting-status" data-course-config-status hidden></p>
+            </div>
             <div class="course-setting-cell course-setting-cell--full" data-course-config-row data-course-config-field="{{ course_config_form.assistant_guidance.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'assistant_guidance' %}">
               <label class="course-setting-label" for="{{ course_config_form.assistant_guidance.id_for_label }}">{{ course_config_form.assistant_guidance.label }}</label>
               {{ course_config_form.assistant_guidance }}
@@ -131,6 +138,14 @@
                 <span>{{ course_config_form.self_enrol_enabled.label }}</span>
               </label>
               <p class="course-setting-help">{{ course_config_form.self_enrol_enabled.help_text }}</p>
+              <p class="course-setting-status" data-course-config-status hidden></p>
+            </div>
+            <div class="course-setting-cell" data-course-config-row data-course-config-field="{{ course_config_form.order_topics_by_most_recent.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'order_topics_by_most_recent' %}">
+              <label class="course-setting-label course-setting-label-checkbox" for="{{ course_config_form.order_topics_by_most_recent.id_for_label }}">
+                {{ course_config_form.order_topics_by_most_recent }}
+                <span>{{ course_config_form.order_topics_by_most_recent.label }}</span>
+              </label>
+              <p class="course-setting-help">{{ course_config_form.order_topics_by_most_recent.help_text }}</p>
               <p class="course-setting-status" data-course-config-status hidden></p>
             </div>
             <div class="course-setting-cell" data-course-config-row data-course-config-field="{{ course_config_form.self_enrol_domain.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'self_enrol_domain' %}">
@@ -228,10 +243,47 @@
               <p class="course-setting-help">{{ course_config_form.coding_question_ratio_percent.help_text }}</p>
               <p class="course-setting-status" data-course-config-status hidden></p>
             </div>
+            <div class="course-setting-cell" data-course-config-row data-course-config-field="{{ course_config_form.calculator_enabled.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'calculator_enabled' %}">
+              <label class="course-setting-label course-setting-label-checkbox" for="{{ course_config_form.calculator_enabled.id_for_label }}">
+                {{ course_config_form.calculator_enabled }}
+                <span>{{ course_config_form.calculator_enabled.label }}</span>
+              </label>
+              <p class="course-setting-help">{{ course_config_form.calculator_enabled.help_text }}</p>
+              <p class="course-setting-status" data-course-config-status hidden></p>
+            </div>
+            <div class="course-setting-cell" data-course-config-row data-course-config-field="{{ course_config_form.coverage_factor.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'coverage_factor' %}">
+              <label class="course-setting-label" for="{{ course_config_form.coverage_factor.id_for_label }}">{{ course_config_form.coverage_factor.label }}</label>
+              {{ course_config_form.coverage_factor }}
+              <p class="course-setting-help">{{ course_config_form.coverage_factor.help_text }}</p>
+              <p class="course-setting-status" data-course-config-status hidden></p>
+            </div>
             <div class="course-setting-cell" data-course-config-row data-course-config-field="{{ course_config_form.advanced_question_start_percent.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'advanced_question_start_percent' %}">
               <label class="course-setting-label" for="{{ course_config_form.advanced_question_start_percent.id_for_label }}">{{ course_config_form.advanced_question_start_percent.label }}</label>
               {{ course_config_form.advanced_question_start_percent }}
               <p class="course-setting-help">{{ course_config_form.advanced_question_start_percent.help_text }}</p>
+              <p class="course-setting-status" data-course-config-status hidden></p>
+            </div>
+          </div>
+        </article>
+
+        <article class="course-settings-group">
+          <div class="course-settings-group-head">
+            <h3>Question flow</h3>
+            <p>Control whether NINE POINT EIGHT ONE automatically moves learners on after feedback.</p>
+          </div>
+          <div class="course-settings-grid">
+            <div class="course-setting-cell" data-course-config-row data-course-config-field="{{ course_config_form.auto_generate_next_question_after_feedback.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'auto_generate_next_question_after_feedback' %}">
+              <label class="course-setting-label course-setting-label-checkbox" for="{{ course_config_form.auto_generate_next_question_after_feedback.id_for_label }}">
+                {{ course_config_form.auto_generate_next_question_after_feedback }}
+                <span>{{ course_config_form.auto_generate_next_question_after_feedback.label }}</span>
+              </label>
+              <p class="course-setting-help">{{ course_config_form.auto_generate_next_question_after_feedback.help_text }}</p>
+              <p class="course-setting-status" data-course-config-status hidden></p>
+            </div>
+            <div class="course-setting-cell" data-course-config-row data-course-config-field="{{ course_config_form.auto_next_question_wait_mean_seconds.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'auto_next_question_wait_mean_seconds' %}">
+              <label class="course-setting-label" for="{{ course_config_form.auto_next_question_wait_mean_seconds.id_for_label }}">{{ course_config_form.auto_next_question_wait_mean_seconds.label }}</label>
+              {{ course_config_form.auto_next_question_wait_mean_seconds }}
+              <p class="course-setting-help">{{ course_config_form.auto_next_question_wait_mean_seconds.help_text }}</p>
               <p class="course-setting-status" data-course-config-status hidden></p>
             </div>
           </div>
@@ -253,18 +305,6 @@
               <label class="course-setting-label" for="{{ course_config_form.validation_weight.id_for_label }}">{{ course_config_form.validation_weight.label }}</label>
               {{ course_config_form.validation_weight }}
               <p class="course-setting-help">{{ course_config_form.validation_weight.help_text }}</p>
-              <p class="course-setting-status" data-course-config-status hidden></p>
-            </div>
-            <div class="course-setting-cell" data-course-config-row data-course-config-field="{{ course_config_form.allow_pre_engagement.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'allow_pre_engagement' %}">
-              <label class="course-setting-label" for="{{ course_config_form.allow_pre_engagement.id_for_label }}">{{ course_config_form.allow_pre_engagement.label }}</label>
-              {{ course_config_form.allow_pre_engagement }}
-              <p class="course-setting-help">{{ course_config_form.allow_pre_engagement.help_text }}</p>
-              <p class="course-setting-status" data-course-config-status hidden></p>
-            </div>
-            <div class="course-setting-cell" data-course-config-row data-course-config-field="{{ course_config_form.engagement_half_life_days.name }}" data-course-config-url="{% url 'standalone:update_course_config_field' course.pk 'engagement_half_life_days' %}">
-              <label class="course-setting-label" for="{{ course_config_form.engagement_half_life_days.id_for_label }}">{{ course_config_form.engagement_half_life_days.label }}</label>
-              {{ course_config_form.engagement_half_life_days }}
-              <p class="course-setting-help">{{ course_config_form.engagement_half_life_days.help_text }}</p>
               <p class="course-setting-status" data-course-config-status hidden></p>
             </div>
           </div>
@@ -392,7 +432,6 @@
                     </h3>
                     <div class="block-chip-row" aria-label="Block summary">
                       <span class="block-chip">Available {{ block.available_from|date:"j M Y" }}</span>
-                      <span class="block-chip">Engagement target {{ block.preview_target_question_count }}</span>
                       <span class="block-chip">{{ block.objective_count }} objectives</span>
                       <span class="block-chip">{{ block.asset_count }} uploads</span>
                       {% if block.regeneration_status != 'idle' %}
@@ -442,6 +481,28 @@
                       {% csrf_token %}
                       <button class="block-action-menu-item" type="submit"{% if block.avatar_generation_status == 'queued' or block.avatar_generation_status == 'running' %} disabled{% endif %}>
                         {% if block.avatar_generation_status == 'queued' or block.avatar_generation_status == 'running' %}Generating avatar...{% else %}Regenerate avatar{% endif %}
+                      </button>
+                    </form>
+                    <form
+                      method="post"
+                      action="{% url 'standalone:block_questions_archive' block.pk %}"
+                      data-async-refresh
+                      data-confirm="Archive all {{ block.active_question_count }} active question{{ block.active_question_count|pluralize }} for this content block? Archived questions stay linked to previous student answers and can be restored when updated learning objectives are a close match."
+                    >
+                      {% csrf_token %}
+                      <button class="block-action-menu-item" type="submit"{% if not block.active_question_count %} disabled{% endif %}>
+                        Archive questions
+                      </button>
+                    </form>
+                    <form
+                      method="post"
+                      action="{% url 'standalone:block_questions_delete' block.pk %}"
+                      data-async-refresh
+                      data-confirm="Delete all {{ block.question_count }} question{{ block.question_count|pluralize }} for this content block? This removes the question bank entries for this block only."
+                    >
+                      {% csrf_token %}
+                      <button class="block-action-menu-item is-warning" type="submit"{% if not block.question_count %} disabled{% endif %}>
+                        Delete questions
                       </button>
                     </form>
                     <form method="post" action="{% url 'standalone:block_delete' block.pk %}" data-async-refresh data-confirm="Delete this content block? This will remove its uploads, learning objectives, and generated questions. Remaining blocks will be re-numbered.">
@@ -501,20 +562,6 @@
                     role="button"
                   >{{ block.available_from|date:"j M Y" }}</strong>
                 </div>
-                <div class="block-meta-tile">
-                  <span class="block-meta-label">Engagement target</span>
-                  <strong
-                    class="inline-editable inline-editable-date"
-                    data-inline-edit
-                    data-inline-url="{% url 'standalone:update_block_config_field' block.pk 'target_question_count' %}"
-                    data-inline-field="target_question_count"
-                    data-inline-input-type="number"
-                    data-inline-value="{{ block.preview_target_question_count }}"
-                    data-inline-label="Engagement target"
-                    tabindex="0"
-                    role="button"
-                  >{{ block.preview_target_question_count }}</strong>
-                </div>
               </div>
 
               <section class="block-detail-section">
@@ -533,6 +580,12 @@
                     <label class="course-setting-label" for="{{ block.block_config_form.distractor_count.id_for_label }}">{{ block.block_config_form.distractor_count.label }}</label>
                     {{ block.block_config_form.distractor_count }}
                     <p class="course-setting-help">{{ block.block_config_form.distractor_count.help_text }}</p>
+                    <p class="course-setting-status" data-block-config-status hidden></p>
+                  </div>
+                  <div class="course-setting-cell" data-block-config-row data-block-config-field="{{ block.block_config_form.coverage_factor.name }}" data-block-config-url="{% url 'standalone:update_block_config_field' block.pk 'coverage_factor' %}">
+                    <label class="course-setting-label" for="{{ block.block_config_form.coverage_factor.id_for_label }}">{{ block.block_config_form.coverage_factor.label }}</label>
+                    {{ block.block_config_form.coverage_factor }}
+                    <p class="course-setting-help">{{ block.block_config_form.coverage_factor.help_text }}</p>
                     <p class="course-setting-status" data-block-config-status hidden></p>
                   </div>
                   <div class="course-setting-cell" data-block-config-row data-block-config-field="{{ block.block_config_form.numeric_ratio_percent.name }}" data-block-config-url="{% url 'standalone:update_block_config_field' block.pk 'numeric_ratio_percent' %}">
@@ -823,6 +876,87 @@
                         <li>No objectives generated yet.</li>
                       {% endfor %}
                     </ul>
+                  </div>
+                </section>
+
+                <section class="block-detail-section course-block-subsection" data-block-card>
+                  <div
+                    class="course-block-subsection-header"
+                    data-block-toggle
+                    data-block-target="resources-content-{{ block.pk }}"
+                    aria-expanded="false"
+                    aria-controls="resources-content-{{ block.pk }}"
+                    tabindex="0"
+                    role="button"
+                  >
+                    <div>
+                      <h4>Resources</h4>
+                    </div>
+                    <div class="subsection-count">
+                      <span>{{ block.resource_count }}</span>
+                      <span class="block-card-icon" aria-hidden="true"></span>
+                    </div>
+                  </div>
+
+                  <div id="resources-content-{{ block.pk }}" class="block-card-content course-block-section-content" hidden>
+                    <form method="post" action="{% url 'standalone:block_resource_create' block.pk %}" class="course-settings-grid">
+                      {% csrf_token %}
+                      <div class="course-setting-cell">
+                        <label class="course-setting-label" for="{{ block.resource_create_form.citation.id_for_label }}">{{ block.resource_create_form.citation.label }}</label>
+                        {{ block.resource_create_form.citation }}
+                        {% if block.resource_create_form.citation.errors %}
+                          <p class="upload-error">{{ block.resource_create_form.citation.errors|join:", " }}</p>
+                        {% endif %}
+                      </div>
+                      <div class="course-setting-cell">
+                        <label class="course-setting-label" for="{{ block.resource_create_form.hyperlink.id_for_label }}">{{ block.resource_create_form.hyperlink.label }}</label>
+                        {{ block.resource_create_form.hyperlink }}
+                        {% if block.resource_create_form.hyperlink.errors %}
+                          <p class="upload-error">{{ block.resource_create_form.hyperlink.errors|join:", " }}</p>
+                        {% endif %}
+                      </div>
+                      <div class="course-setting-cell course-setting-cell--full">
+                        <button class="button" type="submit">Add resource</button>
+                      </div>
+                    </form>
+
+                    <div class="child-block-list resource-form-stack">
+                      {% for resource in block.resources_for_course_detail %}
+                        <article class="block-detail-section resource-editor-card">
+                          <form method="post" action="{% url 'standalone:block_resource_update' resource.pk %}" class="course-settings-grid">
+                            {% csrf_token %}
+                            <div class="course-setting-cell">
+                              <label class="course-setting-label" for="{{ resource.edit_form.citation.id_for_label }}">{{ resource.edit_form.citation.label }}</label>
+                              {{ resource.edit_form.citation }}
+                              {% if resource.edit_form.citation.errors %}
+                                <p class="upload-error">{{ resource.edit_form.citation.errors|join:", " }}</p>
+                              {% endif %}
+                            </div>
+                            <div class="course-setting-cell">
+                              <label class="course-setting-label" for="{{ resource.edit_form.hyperlink.id_for_label }}">{{ resource.edit_form.hyperlink.label }}</label>
+                              {{ resource.edit_form.hyperlink }}
+                              {% if resource.edit_form.hyperlink.errors %}
+                                <p class="upload-error">{{ resource.edit_form.hyperlink.errors|join:", " }}</p>
+                              {% endif %}
+                            </div>
+                            <div class="course-setting-cell course-setting-cell--full">
+                              <div class="block-inline-actions">
+                                <button class="button" type="submit">Save resource</button>
+                                <a class="button secondary" href="{{ resource.hyperlink }}" target="_blank" rel="noopener noreferrer">Open link</a>
+                              </div>
+                            </div>
+                          </form>
+                          <div class="resource-editor-actions">
+                            <form method="post" action="{% url 'standalone:block_resource_delete' resource.pk %}" data-confirm="Delete this resource?">
+                              {% csrf_token %}
+                              <button class="button secondary" type="submit">Delete resource</button>
+                            </form>
+                          </div>
+                        </article>
+                      {% empty %}
+                        <p>No resources yet.</p>
+                      {% endfor %}
+                    </div>
                   </div>
                 </section>
 

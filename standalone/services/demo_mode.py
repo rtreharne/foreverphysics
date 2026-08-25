@@ -9,13 +9,16 @@ from urllib.parse import urlsplit
 
 from django.db import OperationalError, transaction
 from django.db.models import F
+from django.urls import reverse
 
 from standalone.models import Course, CourseBlockCollection, CourseDemoAccess, CourseDemoValidationSession
 from standalone.services.preview import (
     PREVIEW_SESSION_KEY,
     _empty_course_state,
+    attach_certificate_download_url,
     draft_preview_collection_written_answer,
     draft_preview_written_answer,
+    record_preview_navigation_event,
     request_preview_collection_quiz,
     request_preview_quiz,
     send_preview_collection_chat_message,
@@ -80,6 +83,10 @@ def record_demo_access_hit(access: CourseDemoAccess) -> CourseDemoAccess:
     CourseDemoAccess.objects.filter(pk=access.pk).update(access_count=F("access_count") + 1)
     access.refresh_from_db(fields=["access_count", "updated_at"])
     return access
+
+
+def _demo_certificate_download_url(access: CourseDemoAccess) -> str:
+    return reverse("standalone:demo_practice_certificate", args=[access.token])
 
 
 def normalize_demo_iframe_origins(value: str) -> str:
@@ -169,13 +176,24 @@ def _persist_demo_states(
             _save_with_locked_retry(validation_session, update_fields=["validation_state", "updated_at"])
 
 
-def serialize_demo_preview_state(access: CourseDemoAccess, *, active_block_id=None) -> dict:
+def serialize_demo_preview_state(
+    access: CourseDemoAccess,
+    *,
+    active_block_id=None,
+    prefer_welcome_thread: bool = False,
+) -> dict:
     with _demo_access_lock(access.pk):
         locked_access = CourseDemoAccess.objects.select_related("course").get(pk=access.pk)
         request = _demo_request(locked_access)
-        payload = serialize_preview_state(request, locked_access.course, active_block_id=active_block_id, include_projects=False)
+        payload = serialize_preview_state(
+            request,
+            locked_access.course,
+            active_block_id=active_block_id,
+            include_projects=False,
+            prefer_welcome_thread=prefer_welcome_thread,
+        )
         _persist_demo_states(locked_access, request)
-    return payload
+    return attach_certificate_download_url(payload, _demo_certificate_download_url(access))
 
 
 def request_demo_preview_quiz(
@@ -212,7 +230,7 @@ def request_demo_preview_quiz(
             for payload_block in payload.get("blocks", []):
                 payload_block["projects"] = []
             _persist_demo_states(locked_access, request)
-    return payload
+    return attach_certificate_download_url(payload, _demo_certificate_download_url(access))
 
 
 def submit_demo_preview_answer(
@@ -249,7 +267,39 @@ def submit_demo_preview_answer(
             for payload_block in payload.get("blocks", []):
                 payload_block["projects"] = []
             _persist_demo_states(locked_access, request)
-    return payload
+    return attach_certificate_download_url(payload, _demo_certificate_download_url(access))
+
+
+def record_demo_preview_navigation_event(
+    access: CourseDemoAccess,
+    block,
+    question_id: int,
+    *,
+    thread_kind: str = "block",
+    thread_id: int | str | None = None,
+    event_type: str = "page_hidden",
+    client_occurred_at: str = "",
+    collection: CourseBlockCollection | None = None,
+) -> dict:
+    with _demo_access_lock(access.pk):
+        with transaction.atomic():
+            locked_access = CourseDemoAccess.objects.select_for_update().select_related("course").get(pk=access.pk)
+            request = _demo_request(locked_access)
+            payload = record_preview_navigation_event(
+                request,
+                locked_access.course,
+                block,
+                question_id,
+                thread_kind=thread_kind,
+                thread_id=thread_id,
+                event_type=event_type,
+                client_occurred_at=client_occurred_at,
+                collection=collection,
+            )
+            for payload_block in payload.get("blocks", []):
+                payload_block["projects"] = []
+            _persist_demo_states(locked_access, request)
+    return attach_certificate_download_url(payload, _demo_certificate_download_url(access))
 
 
 def draft_demo_preview_written_answer(
@@ -301,7 +351,7 @@ def send_demo_preview_chat_message(
             for payload_block in payload.get("blocks", []):
                 payload_block["projects"] = []
             _persist_demo_states(locked_access, request)
-    return payload
+    return attach_certificate_download_url(payload, _demo_certificate_download_url(access))
 
 
 def reset_demo_preview_state(access: CourseDemoAccess) -> dict:
@@ -309,9 +359,14 @@ def reset_demo_preview_state(access: CourseDemoAccess) -> dict:
         with transaction.atomic():
             locked_access = CourseDemoAccess.objects.select_for_update().select_related("course").get(pk=access.pk)
             request = _demo_request(locked_access, shared_practice_state=_empty_course_state())
-            payload = serialize_preview_state(request, locked_access.course, include_projects=False)
+            payload = serialize_preview_state(
+                request,
+                locked_access.course,
+                include_projects=False,
+                prefer_welcome_thread=True,
+            )
             _persist_demo_states(locked_access, request)
-    return payload
+    return attach_certificate_download_url(payload, _demo_certificate_download_url(access))
 
 
 def get_or_create_demo_validation_session(access: CourseDemoAccess, visitor_key: str) -> CourseDemoValidationSession:

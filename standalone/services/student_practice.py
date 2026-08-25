@@ -25,6 +25,7 @@ from standalone.services.preview import (
     PREVIEW_COLLECTION_THREAD_KIND,
     PREVIEW_SESSION_KEY,
     _empty_course_state,
+    attach_certificate_download_url,
     draft_preview_collection_written_answer,
     draft_preview_written_answer,
     flag_preview_collection_question,
@@ -33,12 +34,14 @@ from standalone.services.preview import (
     regenerate_preview_numeric_feedback,
     request_preview_collection_quiz,
     request_preview_quiz,
+    record_preview_navigation_event,
     send_preview_collection_chat_message,
     send_preview_chat_message,
     serialize_preview_state,
     submit_preview_collection_answer,
     submit_preview_answer,
 )
+from standalone.services.course_feedback import serialize_feedback_thread
 
 
 class _StateSession(dict):
@@ -74,11 +77,26 @@ def _aware_datetime(value):
     return parsed
 
 
+def _response_time_seconds(question_presented_at, answered_at) -> float | None:
+    presented_at = _aware_datetime(question_presented_at)
+    if presented_at is None or answered_at is None:
+        return None
+    delta_seconds = (answered_at - presented_at).total_seconds()
+    if delta_seconds < 0:
+        return None
+    return round(delta_seconds, 3)
+
+
+def _student_certificate_download_url(enrollment: Enrollment) -> str:
+    return reverse("standalone:student_practice_certificate", args=[enrollment.course_id])
+
+
 def _student_course_state(enrollment: Enrollment) -> dict:
     course = enrollment.course
     course_state = _empty_course_state()
     transcripts = course_state.setdefault("transcripts", {})
     collection_threads = course_state.setdefault("collection_threads", {})
+    navigation_events = course_state.setdefault("navigation_events", [])
     max_sequence = 0
     for message in enrollment.practice_messages.select_related("block", "question").order_by("sequence", "created_at"):
         payload = dict(message.payload or {})
@@ -91,6 +109,10 @@ def _student_course_state(enrollment: Enrollment) -> dict:
             payload.setdefault("question_id", message.question_id)
         if message.source_blocks:
             payload.setdefault("source_blocks", message.source_blocks)
+        if payload.get("kind") == "navigation_event":
+            navigation_events.append(payload)
+            max_sequence = max(max_sequence, message.sequence)
+            continue
         thread_kind = str(payload.get("thread_kind") or PREVIEW_BLOCK_THREAD_KIND)
         thread_id = str(payload.get("thread_id") or (message.block_id if thread_kind == PREVIEW_BLOCK_THREAD_KIND else ""))
         if thread_kind == PREVIEW_COLLECTION_THREAD_KIND and thread_id:
@@ -125,41 +147,48 @@ def _student_course_state(enrollment: Enrollment) -> dict:
     )
     course_state["flagged_question_ids"] = [str(question_id) for question_id in flagged_ids]
 
-    thread_message_meta: dict[int, list[dict]] = {}
+    feedback_message_meta: dict[int, list[dict]] = {}
+    question_message_meta: dict[int, list[dict]] = {}
     for block_id, transcript in transcripts.items():
         for payload in transcript:
-            if payload.get("kind") != "feedback":
-                continue
             question_id = int(payload.get("question_id") or 0)
             if question_id <= 0:
                 continue
-            thread_message_meta.setdefault(question_id, []).append(
-                {
-                    "thread_kind": PREVIEW_BLOCK_THREAD_KIND,
-                    "thread_id": int(payload.get("thread_id") or block_id),
-                    "feedback_message_id": payload.get("id"),
-                    "answered_at": payload.get("created_at"),
-                }
-            )
-    for payloads in thread_message_meta.values():
-        payloads.sort(key=lambda item: str(item.get("answered_at") or ""))
+            thread_meta = {
+                "thread_kind": PREVIEW_BLOCK_THREAD_KIND,
+                "thread_id": int(payload.get("thread_id") or block_id),
+                "message_id": payload.get("id"),
+                "created_at": payload.get("created_at"),
+                "payload": payload,
+            }
+            if payload.get("kind") == "question":
+                question_message_meta.setdefault(question_id, []).append(thread_meta)
+            elif payload.get("kind") == "feedback":
+                feedback_message_meta.setdefault(question_id, []).append(thread_meta)
+    for payloads in question_message_meta.values():
+        payloads.sort(key=lambda item: str(item.get("created_at") or ""))
+    for payloads in feedback_message_meta.values():
+        payloads.sort(key=lambda item: str(item.get("created_at") or ""))
     for collection_id, thread_state in collection_threads.items():
         for payload in thread_state.get("transcript", []):
-            if payload.get("kind") != "feedback":
-                continue
             question_id = int(payload.get("question_id") or 0)
             if question_id <= 0:
                 continue
-            thread_message_meta.setdefault(question_id, []).append(
-                {
-                    "thread_kind": PREVIEW_COLLECTION_THREAD_KIND,
-                    "thread_id": int(collection_id),
-                    "feedback_message_id": payload.get("id"),
-                    "answered_at": payload.get("created_at"),
-                }
-            )
-    for payloads in thread_message_meta.values():
-        payloads.sort(key=lambda item: str(item.get("answered_at") or ""))
+            thread_meta = {
+                "thread_kind": PREVIEW_COLLECTION_THREAD_KIND,
+                "thread_id": int(collection_id),
+                "message_id": payload.get("id"),
+                "created_at": payload.get("created_at"),
+                "payload": payload,
+            }
+            if payload.get("kind") == "question":
+                question_message_meta.setdefault(question_id, []).append(thread_meta)
+            elif payload.get("kind") == "feedback":
+                feedback_message_meta.setdefault(question_id, []).append(thread_meta)
+    for payloads in question_message_meta.values():
+        payloads.sort(key=lambda item: str(item.get("created_at") or ""))
+    for payloads in feedback_message_meta.values():
+        payloads.sort(key=lambda item: str(item.get("created_at") or ""))
 
     completed_events = []
     answers = (
@@ -173,16 +202,23 @@ def _student_course_state(enrollment: Enrollment) -> dict:
     for answer in answers:
         question = answer.question
         answered_at = answer.attempt.completed_at or answer.created_at
-        collection_meta = None
-        candidates = thread_message_meta.get(question.pk) or []
-        if candidates:
-            collection_meta = candidates.pop(0)
+        question_meta = None
+        feedback_meta = None
+        question_candidates = question_message_meta.get(question.pk) or []
+        feedback_candidates = feedback_message_meta.get(question.pk) or []
+        if question_candidates:
+            question_meta = question_candidates.pop(0)
+        if feedback_candidates:
+            feedback_meta = feedback_candidates.pop(0)
+        thread_meta = feedback_meta or question_meta
+        question_presented_at = question_meta["created_at"] if question_meta else ""
+        feedback_payload = dict(feedback_meta.get("payload") or {}) if feedback_meta else {}
         completed_events.append(
             {
                 "attempt_question_id": answer.pk,
                 "block_id": answer.attempt.block_id or question.block_id,
-                "thread_kind": collection_meta["thread_kind"] if collection_meta else PREVIEW_BLOCK_THREAD_KIND,
-                "thread_id": collection_meta["thread_id"] if collection_meta else (answer.attempt.block_id or question.block_id),
+                "thread_kind": thread_meta["thread_kind"] if thread_meta else PREVIEW_BLOCK_THREAD_KIND,
+                "thread_id": thread_meta["thread_id"] if thread_meta else (answer.attempt.block_id or question.block_id),
                 "question_id": question.pk,
                 "correct": answer.is_correct,
                 "answered_at": answered_at.isoformat(),
@@ -191,7 +227,13 @@ def _student_course_state(enrollment: Enrollment) -> dict:
                 "question_type": question.question_type,
                 "answer_text": answer.selected_answer,
                 "feedback": answer.feedback,
-                "feedback_message_id": collection_meta["feedback_message_id"] if collection_meta else "",
+                "question_message_id": question_meta["message_id"] if question_meta else "",
+                "question_presented_at": question_presented_at,
+                "response_time_seconds": _response_time_seconds(question_presented_at, answered_at),
+                "feedback_message_id": feedback_meta["message_id"] if feedback_meta else "",
+                "coverage_eligible": feedback_payload.get("coverage_eligible", True),
+                "navigation_event_ids": list(feedback_payload.get("navigation_event_ids") or []),
+                "coverage_exclusion_reason": str(feedback_payload.get("coverage_exclusion_reason") or ""),
             }
         )
     course_state["completed_events"] = completed_events
@@ -218,6 +260,12 @@ def _student_course_state(enrollment: Enrollment) -> dict:
                 continue
             thread_state["pending_question_id"] = message.get("question_id")
     return course_state
+
+
+def _attach_feedback_thread(payload: dict, enrollment: Enrollment) -> dict:
+    course_payload = payload.setdefault("course", {})
+    course_payload["feedback_thread"] = serialize_feedback_thread(enrollment.course)
+    return payload
 
 
 def _sync_completed_events(enrollment: Enrollment, course_state: dict) -> bool:
@@ -288,6 +336,11 @@ def _sync_flags(enrollment: Enrollment, course_state: dict) -> None:
 
 def _sync_messages(enrollment: Enrollment, course_state: dict) -> None:
     fallback_sequence = 0
+    attempt_question_ids_by_feedback_message_id = {
+        str(event.get("feedback_message_id") or ""): int(event.get("attempt_question_id") or 0)
+        for event in course_state.get("completed_events", [])
+        if event.get("feedback_message_id") and int(event.get("attempt_question_id") or 0) > 0
+    }
     for block_id, transcript in course_state.get("transcripts", {}).items():
         for message in transcript:
             fallback_sequence += 1
@@ -310,6 +363,7 @@ def _sync_messages(enrollment: Enrollment, course_state: dict) -> None:
                     "text": str(message.get("text") or ""),
                     "payload": message,
                     "source_blocks": list(message.get("source_blocks") or []),
+                    "attempt_question_id": attempt_question_ids_by_feedback_message_id.get(message_id) or None,
                 },
             )
     collections_by_id = {
@@ -350,8 +404,35 @@ def _sync_messages(enrollment: Enrollment, course_state: dict) -> None:
                     "text": str(message.get("text") or ""),
                     "payload": message,
                     "source_blocks": list(message.get("source_blocks") or []),
+                    "attempt_question_id": attempt_question_ids_by_feedback_message_id.get(message_id) or None,
                 },
             )
+    for event in course_state.get("navigation_events", []):
+        if not isinstance(event, dict):
+            continue
+        fallback_sequence += 1
+        sequence = _message_sequence(event, fallback_sequence)
+        message_id = str(event.get("id") or f"student-practice-navigation-{sequence}")
+        event["id"] = message_id
+        block_id = int(event.get("block_id") or 0)
+        if block_id <= 0:
+            continue
+        question_id = int(event.get("question_id") or 0)
+        question = QuestionBankItem.objects.filter(pk=question_id, course=enrollment.course).first() if question_id else None
+        PracticeMessage.objects.update_or_create(
+            enrollment=enrollment,
+            message_id=message_id,
+            defaults={
+                "block_id": block_id,
+                "question": question,
+                "sequence": sequence,
+                "role": "system",
+                "kind": "navigation_event",
+                "text": "",
+                "payload": event,
+                "source_blocks": [],
+            },
+        )
 
 
 def _sync_state_to_enrollment(enrollment: Enrollment, course_state: dict, *, refresh_metrics: bool = True) -> None:
@@ -524,7 +605,9 @@ def serialize_student_practice_state(
         project_enrollment=enrollment,
     )
     _sync_state_to_enrollment(enrollment, _course_state_from_request(request, enrollment.course), refresh_metrics=False)
-    return _inject_validation_reminders(payload, enrollment)
+    payload = _inject_validation_reminders(payload, enrollment)
+    payload = _attach_feedback_thread(payload, enrollment)
+    return attach_certificate_download_url(payload, _student_certificate_download_url(enrollment))
 
 
 def request_student_practice_quiz(
@@ -553,7 +636,9 @@ def request_student_practice_quiz(
             coding_only=coding_only,
         )
     _sync_state_to_enrollment(enrollment, _course_state_from_request(request, enrollment.course), refresh_metrics=False)
-    return _inject_validation_reminders(payload, enrollment)
+    payload = _inject_validation_reminders(payload, enrollment)
+    payload = _attach_feedback_thread(payload, enrollment)
+    return attach_certificate_download_url(payload, _student_certificate_download_url(enrollment))
 
 
 def draft_student_practice_written_answer(
@@ -569,6 +654,36 @@ def draft_student_practice_written_answer(
     if collection is not None:
         return draft_preview_collection_written_answer(request, enrollment.course, collection, question_id, answer_text)
     return draft_preview_written_answer(request, enrollment.course, block, question_id, answer_text)
+
+
+def record_student_practice_navigation_event(
+    enrollment: Enrollment,
+    block,
+    question_id: int,
+    *,
+    thread_kind: str = PREVIEW_BLOCK_THREAD_KIND,
+    thread_id: int | str | None = None,
+    event_type: str = "page_hidden",
+    client_occurred_at: str = "",
+    collection: CourseBlockCollection | None = None,
+) -> dict:
+    course_state = _student_course_state(enrollment)
+    request = _fake_request(enrollment.course, course_state)
+    payload = record_preview_navigation_event(
+        request,
+        enrollment.course,
+        block,
+        question_id,
+        thread_kind=thread_kind,
+        thread_id=thread_id,
+        event_type=event_type,
+        client_occurred_at=client_occurred_at,
+        collection=collection,
+    )
+    _sync_state_to_enrollment(enrollment, _course_state_from_request(request, enrollment.course), refresh_metrics=False)
+    payload = _inject_validation_reminders(payload, enrollment)
+    payload = _attach_feedback_thread(payload, enrollment)
+    return attach_certificate_download_url(payload, _student_certificate_download_url(enrollment))
 
 
 def submit_student_practice_answer(
@@ -601,7 +716,9 @@ def submit_student_practice_answer(
             answer_text=answer_text,
         )
     _sync_state_to_enrollment(enrollment, _course_state_from_request(request, enrollment.course))
-    return _inject_validation_reminders(payload, enrollment)
+    payload = _inject_validation_reminders(payload, enrollment)
+    payload = _attach_feedback_thread(payload, enrollment)
+    return attach_certificate_download_url(payload, _student_certificate_download_url(enrollment))
 
 
 def regenerate_student_practice_numeric_feedback(
@@ -631,7 +748,9 @@ def regenerate_student_practice_numeric_feedback(
             feedback_message_id,
         )
     _sync_state_to_enrollment(enrollment, _course_state_from_request(request, enrollment.course), refresh_metrics=False)
-    return _inject_validation_reminders(payload, enrollment)
+    payload = _inject_validation_reminders(payload, enrollment)
+    payload = _attach_feedback_thread(payload, enrollment)
+    return attach_certificate_download_url(payload, _student_certificate_download_url(enrollment))
 
 
 def send_student_practice_chat_message(
@@ -648,7 +767,9 @@ def send_student_practice_chat_message(
     else:
         payload = send_preview_chat_message(request, enrollment.course, block, question)
     _sync_state_to_enrollment(enrollment, _course_state_from_request(request, enrollment.course), refresh_metrics=False)
-    return _inject_validation_reminders(payload, enrollment)
+    payload = _inject_validation_reminders(payload, enrollment)
+    payload = _attach_feedback_thread(payload, enrollment)
+    return attach_certificate_download_url(payload, _student_certificate_download_url(enrollment))
 
 
 def flag_student_practice_question(
@@ -665,4 +786,6 @@ def flag_student_practice_question(
     else:
         payload = flag_preview_question(request, enrollment.course, block, question_id)
     _sync_state_to_enrollment(enrollment, _course_state_from_request(request, enrollment.course), refresh_metrics=False)
-    return _inject_validation_reminders(payload, enrollment)
+    payload = _inject_validation_reminders(payload, enrollment)
+    payload = _attach_feedback_thread(payload, enrollment)
+    return attach_certificate_download_url(payload, _student_certificate_download_url(enrollment))

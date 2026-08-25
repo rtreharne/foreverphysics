@@ -905,9 +905,25 @@
     appendMathAwarePlainText(target, sourceText.slice(lastIndex), renderOptions);
   }
 
+  function safeMarkdownLinkUrl(urlText) {
+    const candidate = String(urlText || "").trim();
+    if (!candidate) {
+      return "";
+    }
+    try {
+      const parsed = new URL(candidate, window.location.origin);
+      if (!["http:", "https:", "mailto:"].includes(parsed.protocol)) {
+        return "";
+      }
+      return parsed.href;
+    } catch (_error) {
+      return "";
+    }
+  }
+
   function appendInlineMarkdown(target, inlineText, options = {}) {
     const sourceText = String(inlineText || "");
-    const tokenPattern = /`[^`\n]+`|\*\*(?=\S)[\s\S]*?\S\*\*|\*(?=\S)[\s\S]*?\S\*/g;
+    const tokenPattern = /`[^`\n]+`|\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*(?=\S)[\s\S]*?\S\*\*|\*(?=\S)[\s\S]*?\S\*/g;
     let inlineLastIndex = 0;
     const renderOptions = normalizeRenderOptions(options);
 
@@ -932,6 +948,24 @@
         targetNode.appendChild(code);
         return;
       }
+      if (tokenText.startsWith("[") && tokenText.includes("](") && tokenText.endsWith(")")) {
+        const linkMatch = tokenText.match(/^\[([^\]\n]+)\]\(([^)\s]+)\)$/);
+        const safeUrl = linkMatch ? safeMarkdownLinkUrl(linkMatch[2]) : "";
+        if (!linkMatch || !safeUrl) {
+          appendPlainTextContent(targetNode, tokenText, renderOptions);
+          return;
+        }
+        const link = document.createElement("a");
+        link.className = "preview-message-link";
+        link.href = safeUrl;
+        if (/^https?:/.test(link.protocol)) {
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+        }
+        appendInlineMarkdown(link, linkMatch[1], renderOptions);
+        targetNode.appendChild(link);
+        return;
+      }
       if (
         tokenText.startsWith("**") && tokenText.endsWith("**")
       ) {
@@ -953,7 +987,7 @@
       appendPlainTextContent(targetNode, tokenText, renderOptions);
     }
 
-    sourceText.replace(tokenPattern, (match, offset) => {
+    sourceText.replace(tokenPattern, (match, _linkLabel, _linkUrl, offset) => {
       const plainText = sourceText.slice(inlineLastIndex, offset);
       if (plainText) {
         appendPlainTextContent(target, plainText, renderOptions);
@@ -984,6 +1018,9 @@
   function appendStructuredPlainText(container, text, options = {}) {
     const unorderedListPattern = /^\s*[-*]\s+/;
     const orderedListPattern = /^\s*\d+\.\s+/;
+    const checklistPattern = /^\s*[-*]\s+\[([ xX])\]\s+/;
+    const headingPattern = /^(#{1,4})\s+(.+)$/;
+    const horizontalRulePattern = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
     const normalized = String(text || "").replace(/^\n+|\n+$/g, "");
     if (!normalized) {
       return false;
@@ -994,6 +1031,29 @@
     let activeListType = "";
     let activeListItems = [];
     let appendedAny = false;
+
+    function appendHeading(level, headingText) {
+      const heading = document.createElement(`h${Math.max(2, Math.min(Number(level || 2), 4))}`);
+      heading.className = "preview-message-heading";
+      appendInlineMarkdown(heading, headingText, options);
+      container.appendChild(heading);
+      appendedAny = true;
+    }
+
+    function appendHorizontalRule() {
+      const rule = document.createElement("hr");
+      rule.className = "preview-message-rule";
+      container.appendChild(rule);
+      appendedAny = true;
+    }
+
+    function appendBlockquote(quoteLines) {
+      const quote = document.createElement("blockquote");
+      quote.className = "preview-message-blockquote";
+      appendFormattedMessageContent(quote, quoteLines.join("\n"), options);
+      container.appendChild(quote);
+      appendedAny = true;
+    }
 
     function flushParagraph() {
       if (!paragraphLines.length) {
@@ -1011,10 +1071,23 @@
       }
       const list = document.createElement(activeListType === "ordered" ? "ol" : "ul");
       list.className = "preview-message-list";
-      activeListItems.forEach((itemText) => {
+      activeListItems.forEach((itemData) => {
         const item = document.createElement("li");
         item.className = "preview-message-list-item";
-        appendListItemContent(item, itemText, options);
+        if (typeof itemData === "object" && itemData !== null && itemData.checked !== undefined) {
+          item.classList.add("preview-message-list-item--task");
+          const checkbox = document.createElement("span");
+          checkbox.className = "preview-message-task-box";
+          checkbox.setAttribute("aria-hidden", "true");
+          checkbox.textContent = itemData.checked ? "✓" : "";
+          item.appendChild(checkbox);
+          const body = document.createElement("span");
+          body.className = "preview-message-task-text";
+          appendListItemContent(body, itemData.text, options);
+          item.appendChild(body);
+        } else {
+          appendListItemContent(item, itemData, options);
+        }
         list.appendChild(item);
       });
       container.appendChild(list);
@@ -1029,11 +1102,18 @@
         return;
       }
       const lastItemIndex = activeListItems.length - 1;
-      activeListItems[lastItemIndex] = `${activeListItems[lastItemIndex]}\n${lineText}`;
+      const currentItem = activeListItems[lastItemIndex];
+      if (typeof currentItem === "object" && currentItem !== null) {
+        currentItem.text = `${currentItem.text}\n${lineText}`;
+      } else {
+        activeListItems[lastItemIndex] = `${currentItem}\n${lineText}`;
+      }
     }
 
     lines.forEach((line) => {
       const trimmed = line.trim();
+      const checklistMatch = line.match(checklistPattern);
+      const headingMatch = line.match(headingPattern);
       const isUnorderedListItem = unorderedListPattern.test(line);
       const isOrderedListItem = !isUnorderedListItem && orderedListPattern.test(line);
       const isStandaloneMathLine = Boolean(
@@ -1047,7 +1127,14 @@
           flushList();
         }
         activeListType = nextListType;
-        activeListItems.push(line.replace(isOrderedListItem ? orderedListPattern : unorderedListPattern, "").trim());
+        if (checklistMatch && !isOrderedListItem) {
+          activeListItems.push({
+            checked: checklistMatch[1].toLowerCase() === "x",
+            text: line.replace(checklistPattern, "").trim(),
+          });
+        } else {
+          activeListItems.push(line.replace(isOrderedListItem ? orderedListPattern : unorderedListPattern, "").trim());
+        }
         return;
       }
 
@@ -1065,6 +1152,21 @@
 
       if (!trimmed) {
         flushParagraph();
+        return;
+      }
+      if (headingMatch) {
+        flushParagraph();
+        appendHeading(headingMatch[1].length + 1, headingMatch[2].trim());
+        return;
+      }
+      if (horizontalRulePattern.test(line)) {
+        flushParagraph();
+        appendHorizontalRule();
+        return;
+      }
+      if (trimmed.startsWith(">")) {
+        flushParagraph();
+        appendBlockquote([trimmed.replace(/^>\s?/, "")]);
         return;
       }
       if (isStandaloneMathLine) {

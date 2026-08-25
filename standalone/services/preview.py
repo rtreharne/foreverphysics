@@ -16,6 +16,7 @@ from standalone.models import (
     Course,
     CourseBlock,
     CourseBlockCollection,
+    CourseConfig,
     LearningObjective,
     LearningObjectiveCorrection,
     PracticeAttemptQuestion,
@@ -25,7 +26,7 @@ from standalone.services.guidance import build_chat_guidance_prompt, merge_assis
 from standalone.services.math_questions import math_options_equivalent
 from standalone.services.practice_scoring import (
     combine_block_practice_metrics,
-    engagement_release_date,
+    coverage_progress_snapshot,
     weighted_practice_score,
     base_practice_weights,
 )
@@ -56,11 +57,11 @@ PREVIEW_CHAT_RETRIEVAL_LIMIT = 6
 PREVIEW_CHAT_HISTORY_LIMIT = 6
 PREVIEW_INAPPROPRIATE_MESSAGE_WARNING = "Please keep messages respectful and appropriate. All conversations are logged and auditable by teachers."
 PREVIEW_KEEP_GOING_LINES = (
-    "Hit Quiz to keep going!",
-    "Ready for another one? Hit Quiz.",
-    "Keep the streak going. Hit Quiz.",
-    "Want the next question? Tap Quiz.",
-    "On to the next one. Hit Quiz.",
+    "Press New Question to keep going!",
+    "Ready for another one? Press New Question.",
+    "Keep the streak going. Press New Question.",
+    "Want the next question? Press New Question.",
+    "On to the next one. Press New Question.",
 )
 PREVIEW_KEEP_GOING_DELAY = timedelta(minutes=5)
 WAQ_ALIGNMENT_THRESHOLD = 0.75
@@ -81,8 +82,31 @@ PREVIEW_STATS_QUESTION_TYPE_ORDER = {
     QuestionBankItem.QuestionType.MAQ: 2,
     QuestionBankItem.QuestionType.WAQ: 3,
 }
+PREVIEW_CV_ENTRY_MAX_COMPETENCIES = 4
+PREVIEW_CV_ENTRY_FALLBACK_COMPETENCIES = (
+    "critical thinking and evidence-based judgement",
+    "responsible use of digital study tools",
+    "self-directed learning and reflective improvement",
+)
+PREVIEW_QUESTION_ENGAGEMENT_MAX_SECONDS = 5 * 60
+PREVIEW_NAVIGATION_EVENT_RECENT_LIMIT = 25
 PREVIEW_BLOCK_THREAD_KIND = "block"
 PREVIEW_COLLECTION_THREAD_KIND = "collection"
+PREVIEW_WELCOME_THREAD_KIND = "welcome"
+PREVIEW_WELCOME_THREAD_TITLE = "Welcome and Help"
+PREVIEW_WELCOME_QUIZ_CTA_LABEL = "Start"
+PREVIEW_WELCOME_RESOURCE_CTA_LABEL = "Review Resources First"
+DEFAULT_WELCOME_HELP_MESSAGE = (
+    "Welcome and Help\n\n"
+    "Start here:\n"
+    "1. Press Start below to begin with the first available topic, or choose a topic from the list first.\n"
+    "2. Answer the question that appears to begin building coverage for that topic.\n"
+    '3. Use the "Ask" bar whenever you want clarification or extra help.\n\n'
+    "As you continue:\n"
+    "- Once the green bar at the top of the chat is full, you've covered all of this section's learning objectives.\n"
+    "- If you answer a question incorrectly, don't worry. You'll get another chance to answer it again.\n"
+    "- Once all counted sections are complete, you will be able to download your course certificate."
+)
 
 
 def _empty_course_state() -> dict:
@@ -95,6 +119,7 @@ def _empty_course_state() -> dict:
         "pending_questions": {},
         "written_answer_drafts": {},
         "completed_events": [],
+        "navigation_events": [],
         "progress_milestones": {},
         "collection_threads": {},
     }
@@ -127,19 +152,117 @@ def _next_message_id(course_state: dict) -> str:
     return f"preview-message-{course_state['message_counter']}"
 
 
-def _welcome_message_text(title: str) -> str:
-    return (
-        f'Welcome to {title}. Tap the "Quiz" button to generate a quiz question for this topic, '
-        "or ask about anything in the course."
+def _course_welcome_help_text(course: Course | None) -> str:
+    if course is None:
+        return DEFAULT_WELCOME_HELP_MESSAGE
+    try:
+        configured_text = str(course.config.welcome_help_text or "").strip()
+    except CourseConfig.DoesNotExist:
+        configured_text = ""
+    return configured_text or DEFAULT_WELCOME_HELP_MESSAGE
+
+
+def _course_orders_topics_by_most_recent(course: Course | None) -> bool:
+    if course is None:
+        return True
+    try:
+        return bool(course.config.order_topics_by_most_recent)
+    except CourseConfig.DoesNotExist:
+        return True
+
+
+def _course_auto_generate_next_question_after_feedback(course: Course | None) -> bool:
+    if course is None:
+        return False
+    try:
+        return bool(course.config.auto_generate_next_question_after_feedback)
+    except CourseConfig.DoesNotExist:
+        return False
+
+
+def _course_auto_next_question_wait_mean_seconds(course: Course | None) -> float:
+    if course is None:
+        return 5.0
+    try:
+        return max(0.0, float(course.config.auto_next_question_wait_mean_seconds or 0.0))
+    except (CourseConfig.DoesNotExist, TypeError, ValueError):
+        return 5.0
+
+
+def _parsed_preview_datetime(value) -> datetime | None:
+    parsed = parse_datetime(str(value or ""))
+    if parsed is None:
+        return None
+    if timezone.is_naive(parsed):
+        return timezone.make_aware(parsed, timezone.get_current_timezone())
+    return parsed
+
+
+def _preview_course_for_block(block: CourseBlock) -> Course:
+    return getattr(block, "_preview_course", None) or block.course
+
+
+def _preview_course_for_collection(collection: CourseBlockCollection) -> Course:
+    return getattr(collection, "_preview_course", None) or collection.course
+
+
+def _welcome_message_text(title: str, description: str = "", *, help_text: str = "") -> str:
+    message_parts = [f"Welcome to {title}."]
+    description_text = str(description or "").strip()
+    if description_text:
+        message_parts.append(description_text)
+    guidance_text = str(help_text or "").strip()
+    if guidance_text:
+        message_parts.append(guidance_text)
+    return "\n\n".join(message_parts)
+
+
+def _block_welcome_message_text(block: CourseBlock) -> str:
+    guidance_text = (
+        "Step 1 (optional): Review the resources for this section.\nStep 2: Press Start below to get your first question for this topic."
+        if block.resources.exists()
+        else "Press Start below to get your first question for this topic."
+    )
+    return _welcome_message_text(
+        block.title,
+        block.summary,
+        help_text=guidance_text,
     )
 
 
-def _block_welcome_message_text(block_title: str) -> str:
-    return _welcome_message_text(block_title)
+def _block_welcome_resource_cta_label(block: CourseBlock) -> str:
+    return PREVIEW_WELCOME_RESOURCE_CTA_LABEL if block.resources.exists() else ""
 
 
-def _collection_welcome_message_text(collection_title: str) -> str:
-    return _welcome_message_text(collection_title)
+def _collection_welcome_message_text(collection: CourseBlockCollection, collection_title: str = "") -> str:
+    resolved_title = collection_title or collection.title
+    return _welcome_message_text(
+        resolved_title,
+        help_text="Press Start below to get the next question from this topic group.",
+    )
+
+
+def _course_help_thread_payload(course: Course) -> dict[str, object]:
+    return {
+        "id": "__welcome__",
+        "title": PREVIEW_WELCOME_THREAD_TITLE,
+        "created_at": course.created_at.isoformat(),
+        "available_manual_question_types": [],
+        "transcript": [
+            {
+                "id": "preview-course-help",
+                "created_at": course.created_at.isoformat(),
+                "role": "assistant",
+                "kind": "text",
+                "thread_kind": PREVIEW_WELCOME_THREAD_KIND,
+                "thread_id": 0,
+                "text": _course_welcome_help_text(course),
+                "is_course_help": True,
+                "welcome_quiz_cta_label": PREVIEW_WELCOME_QUIZ_CTA_LABEL,
+                "source_blocks": [],
+            }
+        ],
+    }
 
 
 def _ensure_block_transcript(course_state: dict, block: CourseBlock) -> list[dict]:
@@ -154,13 +277,26 @@ def _ensure_block_transcript(course_state: dict, block: CourseBlock) -> list[dic
                 "kind": "text",
                 "thread_kind": PREVIEW_BLOCK_THREAD_KIND,
                 "thread_id": block.pk,
-                "text": _block_welcome_message_text(block.title),
+                "text": _block_welcome_message_text(block),
                 "is_block_welcome": True,
-                "inline_cta_label": "Test Mode",
+                "welcome_quiz_cta_label": PREVIEW_WELCOME_QUIZ_CTA_LABEL,
+                "resource_cta_label": _block_welcome_resource_cta_label(block),
                 "source_blocks": [block.title],
             }
         )
     return transcript
+
+
+def _pending_question_message_payload(transcript: list[dict], question_id: int) -> dict | None:
+    for message in reversed(transcript):
+        if (
+            message.get("kind") == "question"
+            and int(message.get("question_id") or 0) == int(question_id)
+            and not message.get("answered")
+            and not message.get("flagged")
+        ):
+            return message
+    return None
 
 
 def _collection_thread_state(course_state: dict, collection: CourseBlockCollection) -> dict:
@@ -185,8 +321,9 @@ def _ensure_collection_transcript(course_state: dict, collection: CourseBlockCol
                 "kind": "text",
                 "thread_kind": PREVIEW_COLLECTION_THREAD_KIND,
                 "thread_id": collection.pk,
-                "text": _collection_welcome_message_text(collection.title),
+                "text": _collection_welcome_message_text(collection),
                 "is_collection_welcome": True,
+                "welcome_quiz_cta_label": PREVIEW_WELCOME_QUIZ_CTA_LABEL,
                 "source_blocks": [collection.title],
             }
         )
@@ -223,6 +360,135 @@ def _append_collection_message(course_state: dict, collection: CourseBlockCollec
     return message
 
 
+def _event_counts_toward_coverage(event: dict) -> bool:
+    return bool(event.get("correct")) and event.get("coverage_eligible", True) is not False
+
+
+def _navigation_events(course_state: dict) -> list[dict]:
+    events = course_state.setdefault("navigation_events", [])
+    if not isinstance(events, list):
+        course_state["navigation_events"] = []
+        return course_state["navigation_events"]
+    return events
+
+
+def _matching_navigation_events(course_state: dict, *, question_id: int, thread_kind: str, thread_id: int) -> list[dict]:
+    return [
+        event
+        for event in _navigation_events(course_state)
+        if int(event.get("question_id") or 0) == int(question_id)
+        and str(event.get("thread_kind") or "") == str(thread_kind)
+        and int(event.get("thread_id") or 0) == int(thread_id)
+        and bool(event.get("coverage_disqualifying", True))
+        and not event.get("answered_at")
+    ]
+
+
+def _coverage_integrity_for_answer(course_state: dict, *, question_id: int, thread_kind: str, thread_id: int) -> dict:
+    events = _matching_navigation_events(
+        course_state,
+        question_id=question_id,
+        thread_kind=thread_kind,
+        thread_id=thread_id,
+    )
+    answered_at = timezone.now().isoformat()
+    event_ids = [str(event.get("id") or "") for event in events if event.get("id")]
+    for event in events:
+        event["answered_at"] = answered_at
+    coverage_eligible = not events
+    result = {
+        "coverage_eligible": coverage_eligible,
+        "navigation_event_ids": event_ids,
+        "coverage_exclusion_reason": "page_away" if not coverage_eligible else "",
+    }
+    return result
+
+
+def _coverage_integrity_feedback_note(coverage_eligible: bool) -> str:
+    return ""
+
+
+def record_preview_navigation_event(
+    request,
+    course: Course,
+    block: CourseBlock,
+    question_id: int,
+    *,
+    thread_kind: str = PREVIEW_BLOCK_THREAD_KIND,
+    thread_id: int | str | None = None,
+    event_type: str = "page_hidden",
+    client_occurred_at: str = "",
+    collection: CourseBlockCollection | None = None,
+) -> dict:
+    course_state = _course_state(request, course)
+    normalized_thread_kind = PREVIEW_COLLECTION_THREAD_KIND if thread_kind == PREVIEW_COLLECTION_THREAD_KIND else PREVIEW_BLOCK_THREAD_KIND
+    normalized_thread_id = int(thread_id or (collection.pk if collection is not None else block.pk) or 0)
+    normalized_question_id = int(question_id or 0)
+    if normalized_question_id <= 0 or normalized_thread_id <= 0:
+        return serialize_preview_state(request, course, active_block_id=block.pk)
+
+    if normalized_thread_kind == PREVIEW_COLLECTION_THREAD_KIND:
+        if collection is None:
+            return serialize_preview_state(
+                request,
+                course,
+                active_thread_kind=PREVIEW_COLLECTION_THREAD_KIND,
+                active_thread_id=normalized_thread_id,
+            )
+        pending_question = _collection_pending_question(course, collection, course_state)
+        if pending_question is None or int(pending_question.pk) != normalized_question_id:
+            return serialize_preview_state(
+                request,
+                course,
+                active_thread_kind=PREVIEW_COLLECTION_THREAD_KIND,
+                active_thread_id=collection.pk,
+            )
+        event_block = pending_question.block
+        event_question = pending_question
+    else:
+        pending_question_id = course_state.setdefault("pending_questions", {}).get(str(block.pk))
+        if int(pending_question_id or 0) != normalized_question_id:
+            return serialize_preview_state(request, course, active_block_id=block.pk)
+        event_question = course.question_bank_items.filter(
+            pk=normalized_question_id,
+            course=course,
+            block=block,
+            bank_type=QuestionBankItem.BankType.PRACTICE,
+            status=QuestionBankItem.Status.APPROVED,
+        ).select_related("learning_objective").first()
+        if event_question is None:
+            return serialize_preview_state(request, course, active_block_id=block.pk)
+        event_block = block
+
+    learning_objective = event_question.learning_objective
+    event = {
+        "id": _next_message_id(course_state),
+        "question_id": normalized_question_id,
+        "block_id": event_block.pk,
+        "learning_objective_id": event_question.learning_objective_id,
+        "learning_objective_code": getattr(learning_objective, "code", "") or "",
+        "learning_objective_text": getattr(learning_objective, "text", "") or "",
+        "question_type": event_question.question_type,
+        "question_type_label": QuestionBankItem.display_label_for_question_type(event_question.question_type),
+        "thread_kind": normalized_thread_kind,
+        "thread_id": normalized_thread_id,
+        "event_type": str(event_type or "page_hidden").strip()[:50] or "page_hidden",
+        "occurred_at": timezone.now().isoformat(),
+        "client_occurred_at": str(client_occurred_at or "").strip(),
+        "coverage_disqualifying": True,
+    }
+    _navigation_events(course_state).append(event)
+    request.session.modified = True
+    if normalized_thread_kind == PREVIEW_COLLECTION_THREAD_KIND:
+        return serialize_preview_state(
+            request,
+            course,
+            active_thread_kind=PREVIEW_COLLECTION_THREAD_KIND,
+            active_thread_id=normalized_thread_id,
+        )
+    return serialize_preview_state(request, course, active_block_id=block.pk)
+
+
 def _block_progress_milestones(course_state: dict, block: CourseBlock) -> dict:
     milestone_root = course_state.setdefault("progress_milestones", {})
     return milestone_root.setdefault(
@@ -245,7 +511,12 @@ def _first_active_block(course: Course):
 
 
 def _preview_blocks(course: Course):
-    return list(course.blocks.select_related("config").prefetch_related("learning_objectives").order_by("order", "created_at"))
+    blocks = list(
+        course.blocks.select_related("config").prefetch_related("learning_objectives", "resources").order_by("order", "created_at")
+    )
+    for block in blocks:
+        block._preview_course = course
+    return blocks
 
 
 def _collection_blocks_for_preview(course: Course, collection: CourseBlockCollection, blocks: list[CourseBlock] | None = None) -> list[CourseBlock]:
@@ -258,6 +529,54 @@ def _collection_blocks_for_preview(course: Course, collection: CourseBlockCollec
         for block in preview_blocks
         if block.pk in collection_block_ids and _block_is_accessible(course, block)
     ]
+
+
+def _block_objective_targets(block: CourseBlock) -> dict[int, int]:
+    coverage_factor = max(1, int(block.practice_coverage_factor or 1))
+    return {
+        objective.pk: coverage_factor
+        for objective in block.learning_objectives.all()
+    }
+
+
+def _block_objective_coverage_counts(course_state: dict, block: CourseBlock) -> dict[int, int]:
+    return _block_objective_coverage_counts_for_events(
+        list(course_state.get("completed_events", [])),
+        block,
+    )
+
+
+def _collection_objective_targets(blocks: list[CourseBlock]) -> dict[int, int]:
+    targets: dict[int, int] = {}
+    for block in blocks:
+        coverage_factor = max(1, int(block.practice_coverage_factor or 1))
+        for objective in block.learning_objectives.all():
+            targets[int(objective.pk)] = coverage_factor
+    return targets
+
+
+def _collection_objective_coverage_counts(course_state: dict, collection: CourseBlockCollection, block_ids: set[int]) -> dict[int, int]:
+    counts: dict[int, int] = defaultdict(int)
+    for event in course_state.get("completed_events", []):
+        if str(event.get("thread_kind") or "") != PREVIEW_COLLECTION_THREAD_KIND:
+            continue
+        if int(event.get("thread_id") or 0) != collection.pk or not _event_counts_toward_coverage(event):
+            continue
+        if int(event.get("block_id") or 0) not in block_ids:
+            continue
+        objective_id = event.get("learning_objective_id")
+        if objective_id is None:
+            continue
+        counts[int(objective_id)] += 1
+    return dict(counts)
+
+
+def _covered_objective_ids_from_counts(objective_counts: dict[int, int], objective_targets: dict[int, int]) -> set[int]:
+    return {
+        int(objective_id)
+        for objective_id, target in objective_targets.items()
+        if int(objective_counts.get(int(objective_id), 0) or 0) >= max(1, int(target or 1))
+    }
 
 
 def _flagged_question_ids(course_state: dict) -> set[int]:
@@ -297,6 +616,7 @@ def _question_prompt_message(course_state: dict, block: CourseBlock, question: Q
         question_type_label=question.question_type_label(),
         text=question.stem,
         options=options,
+        block_id=block.pk,
         block_label=block.title,
         learning_objective_id=question.learning_objective_id,
         learning_objective=(question.learning_objective.text if question.learning_objective else "General course understanding"),
@@ -376,6 +696,19 @@ def _manual_preview_question_type_allowed(block: CourseBlock, question_type: str
     if normalized_type is None:
         return True
     return normalized_type in _manual_preview_question_types(block)
+
+
+def _is_advanced_preview_question_type(question_type: str | None) -> bool:
+    return question_type in {
+        QuestionBankItem.QuestionType.MAQ,
+        QuestionBankItem.QuestionType.WAQ,
+    }
+
+
+def _preview_question_type_unlocked(course: Course, block: CourseBlock, course_state: dict, question_type: str | None) -> bool:
+    if not _is_advanced_preview_question_type(question_type):
+        return True
+    return _advanced_question_types_unlocked(course, block, course_state)
 
 
 def _effective_preview_coding_only(block: CourseBlock, question_type: str | None, *, coding_only: bool = False) -> bool:
@@ -488,52 +821,6 @@ def _block_completed_count(course_state: dict, block: CourseBlock) -> int:
     return len([event for event in course_state.get("completed_events", []) if int(event["block_id"]) == block.pk])
 
 
-def _engagement_half_life_days(course: Course) -> int | None:
-    value = getattr(course.config, "engagement_half_life_days", None)
-    if value in (None, ""):
-        return None
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed > 0 else None
-
-
-def _engagement_release_date(block: CourseBlock) -> date | None:
-    return engagement_release_date(block)
-
-
-def _engagement_decay_weight(days_since_release: int, half_life_days: int) -> float:
-    return math.pow(0.5, max(0, days_since_release) / max(1, half_life_days))
-
-
-def _engagement_metrics_from_answer_dates(course: Course, block: CourseBlock, answer_dates: list[date], *, target_question_count: int) -> dict:
-    half_life_days = _engagement_half_life_days(course)
-    release_date = _engagement_release_date(block)
-    completed_count = len(answer_dates)
-    raw_score = round(min(100.0, completed_count * 100.0 / max(1, target_question_count)), 2)
-    if half_life_days is None or release_date is None:
-        return {
-            "engagement": raw_score,
-            "engagement_weighted_count": float(completed_count),
-            "engagement_half_life_days": half_life_days,
-            "engagement_release_date": release_date.isoformat() if release_date else "",
-            "engagement_is_fixed": True,
-        }
-
-    weighted_count = sum(
-        _engagement_decay_weight((answered_on - release_date).days, half_life_days)
-        for answered_on in answer_dates
-    )
-    return {
-        "engagement": round(min(raw_score, weighted_count * 100.0 / max(1, target_question_count)), 2),
-        "engagement_weighted_count": round(weighted_count, 4),
-        "engagement_half_life_days": half_life_days,
-        "engagement_release_date": release_date.isoformat(),
-        "engagement_is_fixed": False,
-    }
-
-
 def _block_is_accessible(course: Course, block: CourseBlock) -> bool:
     return block.is_available() or bool(getattr(course.config, "allow_pre_engagement", False))
 
@@ -546,9 +833,13 @@ def _advanced_question_types_unlocked(course: Course, block: CourseBlock, course
     threshold_percent = _advanced_question_start_percent(block)
     if threshold_percent <= 0:
         return True
-    target_question_count = max(1, block.preview_target_question_count)
-    completed_count = _block_completed_count(course_state, block)
-    return completed_count * 100 >= threshold_percent * target_question_count
+    coverage = float(
+        coverage_progress_snapshot(
+            _block_objective_coverage_counts(course_state, block),
+            _block_objective_targets(block),
+        ).get("coverage") or 0.0
+    )
+    return coverage >= threshold_percent
 
 
 def _effective_preview_question_type(
@@ -568,6 +859,8 @@ def _effective_preview_question_type(
             ordered_question_types = _ordered_preview_question_types_by_delivery(course, block, course_state)
             normalized_type = ordered_question_types[0] if ordered_question_types else QuestionBankItem.QuestionType.MCQ
     if not _manual_preview_question_type_allowed(block, normalized_type, coding_only=coding_only):
+        normalized_type = QuestionBankItem.QuestionType.MCQ
+    if normalized_type and not _preview_question_type_unlocked(course, block, course_state, normalized_type):
         normalized_type = QuestionBankItem.QuestionType.MCQ
     if force_requested_type:
         return normalized_type
@@ -592,12 +885,9 @@ def _fallback_preview_question_types(
     ]
     if not coding_only and QuestionBankItem.QuestionType.NUM in _manual_preview_question_types(block):
         ordered.append(QuestionBankItem.QuestionType.NUM)
-    ordered.extend(
-        [
-            QuestionBankItem.QuestionType.MAQ,
-            QuestionBankItem.QuestionType.WAQ,
-        ]
-    )
+    for advanced_type in (QuestionBankItem.QuestionType.MAQ, QuestionBankItem.QuestionType.WAQ):
+        if _preview_question_type_unlocked(course, block, course_state, advanced_type):
+            ordered.append(advanced_type)
     fallback_types: list[str] = []
     for question_type in ordered:
         if question_type and question_type not in fallback_types:
@@ -681,6 +971,7 @@ def _course_question_queryset(
     course_state: dict,
     question_type: str | None = None,
     *,
+    objective_ids: list[int] | None = None,
     coding_only: bool = False,
     coding_preference: bool | None = None,
 ):
@@ -701,6 +992,8 @@ def _course_question_queryset(
     normalized_type = _normalize_requested_question_type(question_type)
     if normalized_type:
         queryset = queryset.filter(question_type=normalized_type)
+    if objective_ids:
+        queryset = queryset.filter(learning_objective_id__in=objective_ids)
     if coding_only:
         queryset = queryset.filter(is_coding_question=True)
     elif coding_preference is True:
@@ -739,8 +1032,34 @@ def _block_question_history(question_queryset, course_state: dict, block: Course
         for event in recent_events[:3]
         if event.get("question_id") is not None
     }
-    covered_objective_ids = _covered_objective_ids(course_state, block)
-    return questions, objective_presented_counts, chunk_presented_counts, recent_objective_ids, recent_question_ids, covered_objective_ids
+    objective_coverage_counts = _block_objective_coverage_counts(course_state, block)
+    covered_objective_ids = _covered_objective_ids_from_counts(objective_coverage_counts, _block_objective_targets(block))
+    return (
+        questions,
+        objective_presented_counts,
+        chunk_presented_counts,
+        recent_objective_ids,
+        recent_question_ids,
+        objective_coverage_counts,
+        covered_objective_ids,
+    )
+
+
+def _objective_order_map(block: CourseBlock) -> dict[int, int]:
+    return {
+        int(objective.pk): index
+        for index, objective in enumerate(block.learning_objectives.all())
+    }
+
+
+def _pick_randomized_best_candidate(candidates: list[tuple[tuple, QuestionBankItem]]) -> QuestionBankItem | None:
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    best_key = candidates[0][0]
+    best_bucket = [item for item in candidates if item[0] == best_key]
+    random.shuffle(best_bucket)
+    return best_bucket[0][1]
 
 
 def _pick_unseen_question(
@@ -749,6 +1068,7 @@ def _pick_unseen_question(
     course_state: dict,
     question_type: str | None = None,
     *,
+    objective_ids: list[int] | None = None,
     coding_only: bool = False,
     coding_preference: bool | None = None,
 ):
@@ -757,6 +1077,7 @@ def _pick_unseen_question(
         block,
         course_state,
         question_type,
+        objective_ids=objective_ids,
         coding_only=coding_only,
         coding_preference=coding_preference,
     ).annotate(cohort_seen_count=Count("attempt_questions"))
@@ -766,8 +1087,11 @@ def _pick_unseen_question(
         chunk_presented_counts,
         recent_objective_ids,
         recent_question_ids,
+        objective_coverage_counts,
         covered_objective_ids,
     ) = _block_question_history(queryset, course_state, block)
+    coverage_factor = max(1, int(block.practice_coverage_factor or 1))
+    objective_order = _objective_order_map(block)
     preferred_languages_by_block: dict[int, str] = {}
     candidates = []
     for question in questions:
@@ -787,7 +1111,10 @@ def _pick_unseen_question(
             continue
         candidates.append(
             (
+                (
                 0 if question.learning_objective_id not in covered_objective_ids else 1,
+                min(objective_coverage_counts.get(int(question.learning_objective_id or 0), 0), coverage_factor),
+                objective_order.get(int(question.learning_objective_id or 0), len(objective_order)),
                 objective_presented_counts.get(int(question.learning_objective_id or 0), 0),
                 chunk_presented_counts.get(int(question.source_chunk_id or 0), 0),
                 1 if question.learning_objective_id in recent_objective_ids else 0,
@@ -795,13 +1122,11 @@ def _pick_unseen_question(
                 *question_quality_sort_key(question),
                 *coding_question_quality_sort_key(question),
                 question.cohort_seen_count,
-                question.created_at,
-                question.pk,
+                ),
                 question,
             )
         )
-    candidates.sort()
-    return candidates[0][-1] if candidates else None
+    return _pick_randomized_best_candidate(candidates)
 
 
 def _pick_retry_question(
@@ -810,6 +1135,7 @@ def _pick_retry_question(
     course_state: dict,
     question_type: str | None = None,
     *,
+    objective_ids: list[int] | None = None,
     coding_only: bool = False,
     coding_preference: bool | None = None,
 ):
@@ -819,6 +1145,7 @@ def _pick_retry_question(
         block,
         course_state,
         question_type,
+        objective_ids=objective_ids,
         coding_only=coding_only,
         coding_preference=coding_preference,
     )
@@ -828,8 +1155,11 @@ def _pick_retry_question(
         chunk_presented_counts,
         recent_objective_ids,
         recent_question_ids,
-        _covered_objective_ids,
+        objective_coverage_counts,
+        covered_objective_ids,
     ) = _block_question_history(queryset, course_state, block)
+    coverage_factor = max(1, int(block.practice_coverage_factor or 1))
+    objective_order = _objective_order_map(block)
     preferred_languages_by_block: dict[int, str] = {}
     candidates = []
     for question in questions:
@@ -852,6 +1182,10 @@ def _pick_retry_question(
             continue
         candidates.append(
             (
+                (
+                0 if question.learning_objective_id not in covered_objective_ids else 1,
+                min(objective_coverage_counts.get(int(question.learning_objective_id or 0), 0), coverage_factor),
+                objective_order.get(int(question.learning_objective_id or 0), len(objective_order)),
                 1 if question.learning_objective_id in recent_objective_ids else 0,
                 1 if question.pk in recent_question_ids else 0,
                 objective_presented_counts.get(int(question.learning_objective_id or 0), 0),
@@ -860,22 +1194,66 @@ def _pick_retry_question(
                 *coding_question_quality_sort_key(question),
                 state["last_presented_sequence"],
                 state["times_incorrect"],
-                question.pk,
+                ),
                 question,
             )
         )
-    candidates.sort()
-    return candidates[0][-1] if candidates else None
+    return _pick_randomized_best_candidate(candidates)
+
+
+def _pick_retry_question_for_types(
+    course: Course,
+    block: CourseBlock,
+    course_state: dict,
+    question_types: list[str | None],
+    *,
+    objective_ids: list[int] | None = None,
+    coding_only: bool = False,
+) -> QuestionBankItem | None:
+    for question_type in question_types:
+        for coding_preference in _ordered_preview_coding_preferences(
+            course,
+            block,
+            course_state,
+            question_type,
+            coding_only=coding_only,
+        ):
+            question = _pick_retry_question(
+                course,
+                block,
+                course_state,
+                question_type,
+                objective_ids=objective_ids,
+                coding_only=coding_only,
+                coding_preference=coding_preference,
+            )
+            if question is not None:
+                return question
+    return None
 
 
 def _ordered_unmet_objective_ids(course_state: dict, block: CourseBlock) -> list[int]:
-    covered_objective_ids = _covered_objective_ids(course_state, block)
-    unmet_objective_ids = [
-        objective.pk
-        for objective in block.learning_objectives.all()
-        if objective.pk not in covered_objective_ids
-    ]
-    return unmet_objective_ids
+    objective_coverage_counts = _block_objective_coverage_counts(course_state, block)
+    objective_targets = _block_objective_targets(block)
+    unmet_objectives_by_progress: dict[int, list[int]] = defaultdict(list)
+    for objective in block.learning_objectives.all():
+        progress_count = min(
+            objective_coverage_counts.get(int(objective.pk), 0),
+            objective_targets.get(int(objective.pk), 1),
+        )
+        if objective_coverage_counts.get(int(objective.pk), 0) >= objective_targets.get(int(objective.pk), 1):
+            continue
+        unmet_objectives_by_progress[progress_count].append(int(objective.pk))
+
+    ordered_objective_ids: list[int] = []
+    objective_order = _objective_order_map(block)
+    for progress_count in sorted(unmet_objectives_by_progress):
+        objective_ids = sorted(
+            unmet_objectives_by_progress[progress_count],
+            key=lambda objective_id: objective_order.get(int(objective_id), len(objective_order)),
+        )
+        ordered_objective_ids.extend(objective_ids)
+    return ordered_objective_ids
 
 
 def _generation_objective_ids_for_block(course_state: dict, block: CourseBlock) -> list[int]:
@@ -883,9 +1261,7 @@ def _generation_objective_ids_for_block(course_state: dict, block: CourseBlock) 
     if unmet_objective_ids:
         return unmet_objective_ids
 
-    objective_ids = [objective.pk for objective in block.learning_objectives.all()]
-    random.shuffle(objective_ids)
-    return objective_ids
+    return [objective.pk for objective in block.learning_objectives.all()]
 
 
 def _pending_question(course: Course, block: CourseBlock, course_state: dict):
@@ -910,10 +1286,164 @@ def _collection_pending_question(course: Course, collection: CourseBlockCollecti
     ).select_related("learning_objective", "block", "source_chunk").first()
 
 
+def _response_time_seconds(*, question_presented_at: str = "", answered_at: datetime | None = None) -> float | None:
+    if answered_at is None:
+        return None
+    presented_at = _parsed_preview_datetime(question_presented_at)
+    if presented_at is None:
+        return None
+    delta_seconds = (answered_at - presented_at).total_seconds()
+    if delta_seconds < 0:
+        return None
+    return round(delta_seconds, 3)
+
+
+def _completed_events_for_block(completed_events: list[dict], block: CourseBlock) -> list[dict]:
+    return [
+        event
+        for event in completed_events
+        if int(event.get("block_id") or 0) == block.pk
+    ]
+
+
+def _projected_feedback_completed_events(
+    course_state: dict,
+    *,
+    block: CourseBlock,
+    learning_objective_id: int | None,
+    is_correct: bool,
+    coverage_eligible: bool,
+    answered_at: datetime,
+    response_time_seconds: float | None,
+) -> list[dict]:
+    projected_events = list(course_state.get("completed_events", []))
+    projected_events.append(
+        {
+            "block_id": block.pk,
+            "correct": is_correct,
+            "answered_at": answered_at.isoformat(),
+            "learning_objective_id": learning_objective_id,
+            "coverage_eligible": coverage_eligible,
+            "response_time_seconds": response_time_seconds,
+        }
+    )
+    return projected_events
+
+
+def _feedback_count_label(count: int, singular: str, plural: str) -> str:
+    return singular if count == 1 else plural
+
+
+def _block_objective_coverage_counts_for_events(completed_events: list[dict], block: CourseBlock) -> dict[int, int]:
+    counts: dict[int, int] = defaultdict(int)
+    for event in _completed_events_for_block(completed_events, block):
+        if not _event_counts_toward_coverage(event):
+            continue
+        objective_id = event.get("learning_objective_id")
+        if objective_id is None:
+            continue
+        counts[int(objective_id)] += 1
+    return dict(counts)
+
+
+def _feedback_coverage_snapshot_for_block(block: CourseBlock, completed_events: list[dict]) -> dict[str, int | float]:
+    return coverage_progress_snapshot(
+        _block_objective_coverage_counts_for_events(completed_events, block),
+        _block_objective_targets(block),
+    )
+
+
+def _feedback_coverage_line(
+    block: CourseBlock,
+    coverage_snapshot: dict[str, int | float],
+    *,
+    include_block_title: bool = False,
+) -> str:
+    coverage_percent = _format_progress_percent(float(coverage_snapshot.get("coverage") or 0.0))
+    coverage_factor = max(1, int(block.practice_coverage_factor or 1))
+    if coverage_factor > 1:
+        progress_count = int(coverage_snapshot.get("coverage_progress_count") or 0)
+        target_count = int(coverage_snapshot.get("coverage_target_count") or 0)
+        detail = (
+            f"{progress_count}/{target_count} "
+            f"{_feedback_count_label(target_count, 'required correct answer', 'required correct answers')} banked"
+        )
+    else:
+        covered_objective_count = int(coverage_snapshot.get("covered_objective_count") or 0)
+        total_objective_count = int(coverage_snapshot.get("total_objective_count") or 0)
+        detail = (
+            f"{covered_objective_count}/{total_objective_count} "
+            f"{_feedback_count_label(total_objective_count, 'learning objective', 'learning objectives')} covered"
+        )
+    prefix = f"Coverage for {block.title}" if include_block_title else "Coverage"
+    return f"{prefix}: {coverage_percent} ({detail})"
+
+
+def _feedback_eta_text_for_block(
+    block: CourseBlock,
+    coverage_snapshot: dict[str, int | float],
+    completed_events: list[dict],
+) -> str:
+    remaining_coverage_units = max(
+        0,
+        int(coverage_snapshot.get("coverage_target_count") or 0)
+        - int(coverage_snapshot.get("coverage_progress_count") or 0),
+    )
+    if remaining_coverage_units <= 0:
+        return "complete"
+
+    usable_durations: list[float] = []
+    for event in _completed_events_for_block(completed_events, block):
+        answered_at = _parsed_preview_datetime(event.get("answered_at"))
+        if answered_at is None or answered_at.date() < block.available_from:
+            continue
+        duration = _event_response_time_seconds(event)
+        if duration is None or duration > PREVIEW_QUESTION_ENGAGEMENT_MAX_SECONDS:
+            continue
+        usable_durations.append(duration)
+
+    if not usable_durations:
+        return "not enough timing data yet"
+
+    estimated_seconds = remaining_coverage_units * (sum(usable_durations) / len(usable_durations))
+    if estimated_seconds < 60:
+        return "under 1 minute"
+    estimated_minutes = max(1, math.ceil(estimated_seconds / 60))
+    return f"about {estimated_minutes} {'minute' if estimated_minutes == 1 else 'minutes'}"
+
+
+def _append_feedback_progress_summary(
+    feedback_text: str,
+    *,
+    block: CourseBlock,
+    completed_events: list[dict],
+    include_block_title: bool = False,
+) -> str:
+    coverage_snapshot = _feedback_coverage_snapshot_for_block(block, completed_events)
+    coverage_line = _feedback_coverage_line(
+        block,
+        coverage_snapshot,
+        include_block_title=include_block_title,
+    )
+    eta_prefix = f"Estimated time to complete {block.title}" if include_block_title else "Estimated time to complete this topic"
+    eta_line = f"{eta_prefix}: {_feedback_eta_text_for_block(block, coverage_snapshot, completed_events)}"
+    return f"{feedback_text}\n\n{coverage_line}\n{eta_line}"
+
+
 def _objective_for_block(block: CourseBlock, learning_objective_id: int | None):
     if not learning_objective_id:
         return None
     return block.learning_objectives.filter(pk=learning_objective_id).first()
+
+
+def _current_priority_objective_ids(
+    course_state: dict,
+    block: CourseBlock,
+    preferred_objective: LearningObjective | None = None,
+) -> list[int]:
+    if preferred_objective is not None:
+        return [preferred_objective.pk]
+    return _generation_objective_ids_for_block(course_state, block)
 
 
 def _ensure_question_for_block(
@@ -960,8 +1490,71 @@ def _ensure_question_for_block(
         if question is not None and question.pk not in _flagged_question_ids(course_state):
             return question, False
 
+    priority_objective_ids = _current_priority_objective_ids(course_state, block, preferred_objective)
+    current_priority_objective_id = priority_objective_ids[0] if priority_objective_ids else None
+    retry_question_types = [effective_type] if effective_type else []
+    if requested_question_type is None and not effective_coding_only:
+        retry_question_types = _fallback_preview_question_types(
+            course,
+            block,
+            course_state,
+            requested_question_type,
+            coding_only=effective_coding_only,
+        )
     question = None
     if not force_new:
+        if current_priority_objective_id is not None:
+            question = _pick_retry_question_for_types(
+                course,
+                block,
+                course_state,
+                retry_question_types,
+                objective_ids=[current_priority_objective_id],
+                coding_only=effective_coding_only,
+            )
+            if question is not None:
+                return question, True
+            if question is None:
+                for coding_preference in _ordered_preview_coding_preferences(
+                    course,
+                    block,
+                    course_state,
+                    effective_type,
+                    coding_only=effective_coding_only,
+                ):
+                    question = _pick_unseen_question(
+                        course,
+                        block,
+                        course_state,
+                        effective_type,
+                        objective_ids=[current_priority_objective_id],
+                        coding_only=effective_coding_only,
+                        coding_preference=coding_preference,
+                    )
+                    if question is not None:
+                        break
+            if question is None and course_question_generation_budget(course).can_generate:
+                question, _ = generate_question_pair_for_block(
+                    block,
+                    preferred_objective_ids=[current_priority_objective_id],
+                    strict_preferred_objectives=True,
+                    question_type=effective_type,
+                    raise_generation_errors=False,
+                    allow_numeric_recent_angle_fallback=True,
+                    force_coding=effective_coding_only,
+                )
+            if question is not None:
+                return question, True
+
+        question = _pick_retry_question_for_types(
+            course,
+            block,
+            course_state,
+            retry_question_types,
+            coding_only=effective_coding_only,
+        )
+        if question is not None:
+            return question, True
         for coding_preference in _ordered_preview_coding_preferences(
             course,
             block,
@@ -969,7 +1562,7 @@ def _ensure_question_for_block(
             effective_type,
             coding_only=effective_coding_only,
         ):
-            question = _pick_retry_question(
+            question = _pick_unseen_question(
                 course,
                 block,
                 course_state,
@@ -979,24 +1572,6 @@ def _ensure_question_for_block(
             )
             if question is not None:
                 break
-        if question is None:
-            for coding_preference in _ordered_preview_coding_preferences(
-                course,
-                block,
-                course_state,
-                effective_type,
-                coding_only=effective_coding_only,
-            ):
-                question = _pick_unseen_question(
-                    course,
-                    block,
-                    course_state,
-                    effective_type,
-                    coding_only=effective_coding_only,
-                    coding_preference=coding_preference,
-                )
-                if question is not None:
-                    break
         if question is None and (requested_question_type is None or effective_coding_only):
             question, is_new_request = _fallback_question_for_block(
                 course,
@@ -1157,6 +1732,8 @@ def _question_available_for_collection(
 ) -> bool:
     if not _manual_preview_question_type_allowed(block, question_type):
         return False
+    if not _preview_question_type_unlocked(course, block, course_state, question_type):
+        return False
     for coding_preference in _ordered_preview_coding_preferences(course, block, course_state, question_type):
         if _pick_retry_question(course, block, course_state, question_type, coding_preference=coding_preference) is not None:
             return True
@@ -1189,7 +1766,6 @@ def _ensure_question_for_collection(
 
     for question_type in ordered_types:
         candidate_blocks = [block for block in blocks if _question_available_for_collection(course, block, course_state, question_type)]
-        random.shuffle(candidate_blocks)
         for block in candidate_blocks:
             for coding_preference in _ordered_preview_coding_preferences(course, block, course_state, question_type):
                 question = _pick_retry_question(
@@ -1201,6 +1777,10 @@ def _ensure_question_for_collection(
                 )
                 if question is not None:
                     return question, True
+
+    for question_type in ordered_types:
+        candidate_blocks = [block for block in blocks if _question_available_for_collection(course, block, course_state, question_type)]
+        for block in candidate_blocks:
             for coding_preference in _ordered_preview_coding_preferences(course, block, course_state, question_type):
                 question = _pick_unseen_question(
                     course,
@@ -1216,8 +1796,12 @@ def _ensure_question_for_collection(
         raise QuestionGenerationUnavailableError(live_generation_unavailable_message(course))
 
     for question_type in ordered_types:
-        candidate_blocks = [block for block in blocks if _manual_preview_question_type_allowed(block, question_type)]
-        random.shuffle(candidate_blocks)
+        candidate_blocks = [
+            block
+            for block in blocks
+            if _manual_preview_question_type_allowed(block, question_type)
+            and _preview_question_type_unlocked(course, block, course_state, question_type)
+        ]
         for block in candidate_blocks:
             question, _validation = generate_question_pair_for_block(
                 block,
@@ -1231,7 +1815,7 @@ def _ensure_question_for_collection(
             if question is not None:
                 return question, True
 
-    for block in random.sample(blocks, len(blocks)):
+    for block in blocks:
         question, _validation = generate_question_pair_for_block(
             block,
             preferred_objective_ids=_generation_objective_ids_for_block(course_state, block),
@@ -1442,6 +2026,7 @@ def request_preview_collection_quiz(
             question_type_label=question.question_type_label(),
             text=question.stem,
             options=random.sample(question.all_answer_options(), len(question.all_answer_options())),
+            block_id=question.block.pk,
             block_label=question.block.title,
             learning_objective_id=question.learning_objective_id,
             learning_objective=(question.learning_objective.text if question.learning_objective else "General course understanding"),
@@ -1665,22 +2250,21 @@ def _written_answer_alignment(question: QuestionBankItem, answer_text: str) -> d
 
 def _clear_written_answer_semantic_cache(draft: dict) -> None:
     draft["semantic_answer_text"] = ""
-    draft["semantic_bucket"] = -1
     draft["semantic_score"] = None
     draft["semantic_aligned"] = False
 
 
-def _merged_written_answer_alignment(local_alignment: dict, semantic_score: float | None, semantic_aligned: bool) -> dict:
-    if semantic_score is None:
+def _judged_written_answer_alignment(local_alignment: dict, judged_score: float | None, judged_aligned: bool = False) -> dict:
+    if judged_score is None:
         return local_alignment
-    merged_ratio = max(local_alignment["alignment_ratio"], max(0.0, min(1.0, semantic_score)))
-    if semantic_aligned:
-        merged_ratio = max(merged_ratio, WAQ_ALIGNMENT_THRESHOLD + 0.03)
+    judged_ratio = max(0.0, min(1.0, float(judged_score)))
+    if judged_aligned:
+        judged_ratio = max(judged_ratio, WAQ_ALIGNMENT_THRESHOLD + 0.03)
     return {
         **local_alignment,
-        "alignment_ratio": merged_ratio,
-        "alignment_score": int(round(merged_ratio * 100)),
-        "alignment_state": _written_answer_state(merged_ratio, local_alignment["answer_text"]),
+        "alignment_ratio": judged_ratio,
+        "alignment_score": int(round(judged_ratio * 100)),
+        "alignment_state": _written_answer_state(judged_ratio, local_alignment["answer_text"]),
     }
 
 
@@ -1761,29 +2345,24 @@ def _draft_written_answer_alignment(question: QuestionBankItem, block: CourseBlo
     normalized_answer = local_alignment["answer_text"]
     if (
         not settings.OPENAI_API_KEY
-        or not bool(getattr(settings, "PREVIEW_WAQ_OPENAI_DRAFT_ENABLED", False))
-        or len(normalized_answer) < PREVIEW_WAQ_OPENAI_DRAFT_MIN_CHARS
         or len(re.findall(r"[a-z0-9]+", normalized_answer.lower())) < PREVIEW_WAQ_MIN_SUBSTANTIVE_WORDS
     ):
         _clear_written_answer_semantic_cache(draft)
         return local_alignment
 
-    current_bucket = len(normalized_answer) // PREVIEW_WAQ_OPENAI_CHECK_INTERVAL
     cached_answer = str(draft.get("semantic_answer_text", ""))
-    cached_bucket = int(draft.get("semantic_bucket", -1))
     cached_score = draft.get("semantic_score")
     cached_aligned = bool(draft.get("semantic_aligned"))
 
     if (
         cached_score is not None
-        and cached_bucket == current_bucket
         and cached_answer
-        and normalized_answer.startswith(cached_answer)
+        and normalized_answer == cached_answer
     ):
-        return _merged_written_answer_alignment(local_alignment, float(cached_score), cached_aligned)
+        return _judged_written_answer_alignment(local_alignment, float(cached_score), cached_aligned)
 
     try:
-        judged = _openai_written_answer_grade(question, block, normalized_answer, draft_mode=True)
+        judged = _openai_written_answer_grade(question, block, normalized_answer, draft_mode=False)
     except Exception:
         _clear_written_answer_semantic_cache(draft)
         return local_alignment
@@ -1791,12 +2370,11 @@ def _draft_written_answer_alignment(question: QuestionBankItem, block: CourseBlo
     draft.update(
         {
             "semantic_answer_text": normalized_answer,
-            "semantic_bucket": current_bucket,
             "semantic_score": judged["score"],
             "semantic_aligned": bool(judged["aligned"]),
         }
     )
-    return _merged_written_answer_alignment(local_alignment, judged["score"], bool(judged["aligned"]))
+    return _judged_written_answer_alignment(local_alignment, judged["score"], bool(judged["aligned"]))
 
 
 def _fallback_written_answer_feedback(question: QuestionBankItem, alignment: dict) -> str:
@@ -1818,12 +2396,11 @@ def _grade_written_answer_response(question: QuestionBankItem, block: CourseBloc
         try:
             judged = _openai_written_answer_grade(question, block, answer_text)
             judged_score = judged["score"]
-            judged_alignment = {
-                **fallback_alignment,
-                "alignment_ratio": judged_score,
-                "alignment_score": int(round(judged_score * 100)),
-                "alignment_state": _written_answer_state(judged_score, fallback_alignment["answer_text"]),
-            }
+            judged_alignment = _judged_written_answer_alignment(
+                fallback_alignment,
+                judged_score,
+                bool(judged["aligned"]),
+            )
             is_correct = bool(judged["aligned"]) or judged_score >= WAQ_ALIGNMENT_THRESHOLD
             if is_correct:
                 explanation = normalize_explanation_text(question.explanation, math_metadata=question.math_metadata)
@@ -1939,23 +2516,21 @@ def _refresh_block_progress_message(course_state: dict, block: CourseBlock) -> N
     milestones = _block_progress_milestones(course_state, block)
     covered_objective_count = int(metrics.get("covered_objective_count") or 0)
     total_objective_count = int(metrics.get("total_objective_count") or 0)
-    completed_count = int(metrics.get("completed_count") or 0)
-    target_question_count = int(metrics.get("target_question_count") or 0)
+    coverage_factor = int(metrics.get("coverage_factor") or 1)
     coverage_complete = total_objective_count > 0 and float(metrics.get("coverage") or 0.0) >= 100.0
-    engagement_complete = target_question_count > 0 and float(metrics.get("engagement") or 0.0) >= 100.0
 
     lines: list[str] = []
     if coverage_complete and not milestones.get("coverage_complete_announced"):
-        lines.append(
-            f"Coverage is complete for this block: you've covered all {covered_objective_count} learning objectives."
-        )
+        if coverage_factor > 1:
+            lines.append(
+                "Coverage is complete for this block: "
+                f"you've met the required {coverage_factor} correct questions for all {covered_objective_count} learning objectives."
+            )
+        else:
+            lines.append(
+                f"Coverage is complete for this block: you've covered all {covered_objective_count} learning objectives."
+            )
         milestones["coverage_complete_announced"] = True
-
-    if engagement_complete and not milestones.get("engagement_complete_announced"):
-        lines.append(
-            f"You've reached this block's engagement target: {completed_count} of {target_question_count} questions answered."
-        )
-        milestones["engagement_complete_announced"] = True
 
     if not lines:
         return
@@ -2077,6 +2652,15 @@ def regenerate_preview_numeric_feedback(
         chunk_text=getattr(refreshed_question.source_chunk, "text", ""),
         objective_symbol_heuristics=getattr(refreshed_question.learning_objective, "symbol_heuristics", {}),
     )
+    if feedback_message.get("coverage_eligible") is False:
+        coverage_feedback_note = _coverage_integrity_feedback_note(False)
+        if coverage_feedback_note:
+            new_feedback_text = f"{new_feedback_text}\n\n{coverage_feedback_note}"
+    new_feedback_text = _append_feedback_progress_summary(
+        new_feedback_text,
+        block=block,
+        completed_events=list(course_state.get("completed_events", [])),
+    )
     if not _replace_feedback_message_text(
         transcript,
         feedback_message_id=feedback_message_id,
@@ -2173,6 +2757,16 @@ def regenerate_preview_collection_numeric_feedback(
         chunk_text=getattr(refreshed_question.source_chunk, "text", ""),
         objective_symbol_heuristics=getattr(refreshed_question.learning_objective, "symbol_heuristics", {}),
     )
+    if feedback_message.get("coverage_eligible") is False:
+        coverage_feedback_note = _coverage_integrity_feedback_note(False)
+        if coverage_feedback_note:
+            new_feedback_text = f"{new_feedback_text}\n\n{coverage_feedback_note}"
+    new_feedback_text = _append_feedback_progress_summary(
+        new_feedback_text,
+        block=question.block,
+        completed_events=list(course_state.get("completed_events", [])),
+        include_block_title=True,
+    )
     if not _replace_feedback_message_text(
         transcript,
         feedback_message_id=feedback_message_id,
@@ -2227,10 +2821,42 @@ def submit_preview_answer(request, course: Course, block: CourseBlock, question_
         feedback_text = _feedback_text(question, normalized_answers, is_correct, missing_answers, extra_answers)
         answer_display_text = ", ".join(normalized_answers)
     include_keep_going_line = _should_add_keep_going_line(transcript)
+    question_message = _pending_question_message_payload(transcript, question_id)
+    question_presented_at = str(question_message.get("created_at") or "") if question_message else ""
+    answered_at = timezone.now()
+    response_time_seconds = _response_time_seconds(
+        question_presented_at=question_presented_at,
+        answered_at=answered_at,
+    )
+    coverage_integrity = _coverage_integrity_for_answer(
+        course_state,
+        question_id=question_id,
+        thread_kind=PREVIEW_BLOCK_THREAD_KIND,
+        thread_id=block.pk,
+    )
+    coverage_eligible = bool(coverage_integrity["coverage_eligible"])
+    coverage_feedback_note = _coverage_integrity_feedback_note(coverage_eligible)
+    feedback_text_for_display = f"{feedback_text}\n\n{coverage_feedback_note}" if coverage_feedback_note else feedback_text
+    feedback_text_for_display = _append_feedback_progress_summary(
+        feedback_text_for_display,
+        block=block,
+        completed_events=_projected_feedback_completed_events(
+            course_state,
+            block=block,
+            learning_objective_id=question.learning_objective_id,
+            is_correct=is_correct,
+            coverage_eligible=coverage_eligible,
+            answered_at=answered_at,
+            response_time_seconds=response_time_seconds,
+        ),
+    )
 
     for message in reversed(transcript):
         if message.get("kind") == "question" and message.get("question_id") == question_id and not message.get("answered"):
             message["answered"] = True
+            if not coverage_eligible:
+                message["coverage_eligible"] = False
+                message["coverage_exclusion_reason"] = coverage_integrity["coverage_exclusion_reason"]
             if question.is_written_answer():
                 message["submitted_text"] = answer_display_text
                 message["alignment_score"] = written_alignment["alignment_score"] if written_alignment else 0
@@ -2250,39 +2876,48 @@ def submit_preview_answer(request, course: Course, block: CourseBlock, question_
         block,
         "assistant",
         "feedback",
-        text=_feedback_with_keep_going_line(course_state, feedback_text) if include_keep_going_line else feedback_text,
+        text=_feedback_with_keep_going_line(course_state, feedback_text_for_display) if include_keep_going_line else feedback_text_for_display,
         correct=is_correct,
         question_id=question.pk,
         question_type=question.question_type,
         selected_answer_text=normalized_answers[0] if normalized_answers else answer_display_text,
         can_regenerate_numeric_feedback=question.is_numeric(),
         source_blocks=[block.title],
+        coverage_eligible=coverage_eligible,
+        navigation_event_ids=coverage_integrity["navigation_event_ids"],
+        coverage_exclusion_reason=coverage_integrity["coverage_exclusion_reason"],
     )
 
     course_state["completion_sequence"] = course_state.get("completion_sequence", 0) + 1
     state = _question_state(course_state, question_id)
-    if is_correct:
+    if is_correct and coverage_eligible:
         state["times_correct"] += 1
         state["retired_at"] = timezone.now().isoformat()
-    else:
+    elif not is_correct:
         state["times_incorrect"] += 1
-    course_state.setdefault("completed_events", []).append(
-        {
-            "block_id": block.pk,
-            "thread_kind": PREVIEW_BLOCK_THREAD_KIND,
-            "thread_id": block.pk,
-            "question_id": question.pk,
-            "correct": is_correct,
-            "answered_at": timezone.now().isoformat(),
-            "learning_objective_id": question.learning_objective_id,
-            "source_chunk_id": question.source_chunk_id,
-            "question_type": question.question_type,
-            "selected_answers": normalized_answers,
-            "answer_text": answer_display_text,
-            "feedback": feedback_text,
-            "feedback_message_id": feedback_message["id"],
-        }
-    )
+    completed_event = {
+        "block_id": block.pk,
+        "thread_kind": PREVIEW_BLOCK_THREAD_KIND,
+        "thread_id": block.pk,
+        "question_id": question.pk,
+        "correct": is_correct,
+        "answered_at": answered_at.isoformat(),
+        "question_message_id": str(question_message.get("id") or "") if question_message else "",
+        "question_presented_at": question_presented_at,
+        "response_time_seconds": response_time_seconds,
+        "learning_objective_id": question.learning_objective_id,
+        "source_chunk_id": question.source_chunk_id,
+        "question_type": question.question_type,
+        "selected_answers": normalized_answers,
+        "answer_text": answer_display_text,
+        "feedback": feedback_text_for_display,
+        "feedback_message_id": feedback_message["id"],
+        "coverage_eligible": coverage_eligible,
+        "navigation_event_ids": coverage_integrity["navigation_event_ids"],
+    }
+    if not coverage_eligible:
+        completed_event["coverage_exclusion_reason"] = coverage_integrity["coverage_exclusion_reason"]
+    course_state.setdefault("completed_events", []).append(completed_event)
     course_state.setdefault("pending_questions", {})[str(block.pk)] = None
     _clear_written_answer_draft(course_state, question_id)
     _refresh_block_progress_message(course_state, block)
@@ -2328,10 +2963,43 @@ def submit_preview_collection_answer(
         feedback_text = _feedback_text(question, normalized_answers, is_correct, missing_answers, extra_answers)
         answer_display_text = ", ".join(normalized_answers)
     include_keep_going_line = _should_add_keep_going_line(transcript)
+    question_message = _pending_question_message_payload(transcript, question_id)
+    question_presented_at = str(question_message.get("created_at") or "") if question_message else ""
+    answered_at = timezone.now()
+    response_time_seconds = _response_time_seconds(
+        question_presented_at=question_presented_at,
+        answered_at=answered_at,
+    )
+    coverage_integrity = _coverage_integrity_for_answer(
+        course_state,
+        question_id=question_id,
+        thread_kind=PREVIEW_COLLECTION_THREAD_KIND,
+        thread_id=collection.pk,
+    )
+    coverage_eligible = bool(coverage_integrity["coverage_eligible"])
+    coverage_feedback_note = _coverage_integrity_feedback_note(coverage_eligible)
+    feedback_text_for_display = f"{feedback_text}\n\n{coverage_feedback_note}" if coverage_feedback_note else feedback_text
+    feedback_text_for_display = _append_feedback_progress_summary(
+        feedback_text_for_display,
+        block=question.block,
+        completed_events=_projected_feedback_completed_events(
+            course_state,
+            block=question.block,
+            learning_objective_id=question.learning_objective_id,
+            is_correct=is_correct,
+            coverage_eligible=coverage_eligible,
+            answered_at=answered_at,
+            response_time_seconds=response_time_seconds,
+        ),
+        include_block_title=True,
+    )
 
     for message in reversed(transcript):
         if message.get("kind") == "question" and message.get("question_id") == question_id and not message.get("answered"):
             message["answered"] = True
+            if not coverage_eligible:
+                message["coverage_eligible"] = False
+                message["coverage_exclusion_reason"] = coverage_integrity["coverage_exclusion_reason"]
             if question.is_written_answer():
                 message["submitted_text"] = answer_display_text
                 message["alignment_score"] = written_alignment["alignment_score"] if written_alignment else 0
@@ -2351,39 +3019,48 @@ def submit_preview_collection_answer(
         collection,
         "assistant",
         "feedback",
-        text=_feedback_with_keep_going_line(course_state, feedback_text) if include_keep_going_line else feedback_text,
+        text=_feedback_with_keep_going_line(course_state, feedback_text_for_display) if include_keep_going_line else feedback_text_for_display,
         correct=is_correct,
         question_id=question.pk,
         question_type=question.question_type,
         selected_answer_text=normalized_answers[0] if normalized_answers else answer_display_text,
         can_regenerate_numeric_feedback=question.is_numeric(),
         source_blocks=[question.block.title],
+        coverage_eligible=coverage_eligible,
+        navigation_event_ids=coverage_integrity["navigation_event_ids"],
+        coverage_exclusion_reason=coverage_integrity["coverage_exclusion_reason"],
     )
 
     course_state["completion_sequence"] = course_state.get("completion_sequence", 0) + 1
     state = _question_state(course_state, question_id)
-    if is_correct:
+    if is_correct and coverage_eligible:
         state["times_correct"] += 1
         state["retired_at"] = timezone.now().isoformat()
-    else:
+    elif not is_correct:
         state["times_incorrect"] += 1
-    course_state.setdefault("completed_events", []).append(
-        {
-            "block_id": question.block.pk,
-            "thread_kind": PREVIEW_COLLECTION_THREAD_KIND,
-            "thread_id": collection.pk,
-            "question_id": question.pk,
-            "correct": is_correct,
-            "answered_at": timezone.now().isoformat(),
-            "learning_objective_id": question.learning_objective_id,
-            "source_chunk_id": question.source_chunk_id,
-            "question_type": question.question_type,
-            "selected_answers": normalized_answers,
-            "answer_text": answer_display_text,
-            "feedback": feedback_text,
-            "feedback_message_id": feedback_message["id"],
-        }
-    )
+    completed_event = {
+        "block_id": question.block.pk,
+        "thread_kind": PREVIEW_COLLECTION_THREAD_KIND,
+        "thread_id": collection.pk,
+        "question_id": question.pk,
+        "correct": is_correct,
+        "answered_at": answered_at.isoformat(),
+        "question_message_id": str(question_message.get("id") or "") if question_message else "",
+        "question_presented_at": question_presented_at,
+        "response_time_seconds": response_time_seconds,
+        "learning_objective_id": question.learning_objective_id,
+        "source_chunk_id": question.source_chunk_id,
+        "question_type": question.question_type,
+        "selected_answers": normalized_answers,
+        "answer_text": answer_display_text,
+        "feedback": feedback_text_for_display,
+        "feedback_message_id": feedback_message["id"],
+        "coverage_eligible": coverage_eligible,
+        "navigation_event_ids": coverage_integrity["navigation_event_ids"],
+    }
+    if not coverage_eligible:
+        completed_event["coverage_exclusion_reason"] = coverage_integrity["coverage_exclusion_reason"]
+    course_state.setdefault("completed_events", []).append(completed_event)
     _collection_thread_state(course_state, collection)["pending_question_id"] = None
     _clear_written_answer_draft(course_state, question_id)
     _refresh_block_progress_message(course_state, question.block)
@@ -3078,29 +3755,17 @@ def _block_metrics(course_state: dict, block: CourseBlock) -> dict:
     completed_count = _block_completed_count(course_state, block)
     correct_count = sum(1 for event in completed_events if event["correct"])
     incorrect_count = max(0, completed_count - correct_count)
-    objective_ids = {
-        int(event["learning_objective_id"])
-        for event in completed_events
-        if event["correct"] and event.get("learning_objective_id") is not None
-    }
-    total_objectives = block.learning_objectives.count()
-    covered_objective_count = len(objective_ids)
-    target_question_count = max(1, block.preview_target_question_count)
-    answer_dates = [datetime.fromisoformat(event["answered_at"]).date() for event in completed_events]
-    engagement_metrics = _engagement_metrics_from_answer_dates(
-        block.course,
-        block,
-        answer_dates,
-        target_question_count=target_question_count,
-    )
+    objective_targets = _block_objective_targets(block)
+    objective_counts = _block_objective_coverage_counts(course_state, block)
+    coverage_snapshot = coverage_progress_snapshot(objective_counts, objective_targets)
+    total_objectives = int(coverage_snapshot["total_objective_count"])
+    covered_objective_count = int(coverage_snapshot["covered_objective_count"])
 
     mastery = round((correct_count * 100 / completed_count), 2) if completed_count else 0.0
-    coverage = round((covered_objective_count * 100 / total_objectives), 2) if total_objectives else 0.0
-    engagement = float(engagement_metrics["engagement"])
+    coverage = float(coverage_snapshot["coverage"])
     metric_values = {
         "mastery": mastery,
         "coverage": coverage,
-        "engagement": engagement,
     }
     overall = _weighted_practice_score(block.course, metric_values)
     weights = base_practice_weights(block.course)
@@ -3110,18 +3775,20 @@ def _block_metrics(course_state: dict, block: CourseBlock) -> dict:
         "overall": overall,
         "mastery": mastery,
         "coverage": coverage,
-        "engagement": engagement,
+        "engagement": 0.0,
         "completed_count": completed_count,
         "correct_count": correct_count,
         "incorrect_count": incorrect_count,
         "covered_objective_count": covered_objective_count,
+        "coverage_progress_count": int(coverage_snapshot["coverage_progress_count"]),
+        "coverage_target_count": int(coverage_snapshot["coverage_target_count"]),
+        "coverage_factor": max(1, int(block.practice_coverage_factor or 1)),
         "total_objective_count": total_objectives,
-        "engagement_weighted_count": engagement_metrics["engagement_weighted_count"],
-        "engagement_half_life_days": engagement_metrics["engagement_half_life_days"],
-        "engagement_release_date": engagement_metrics["engagement_release_date"],
-        "engagement_is_fixed": engagement_metrics["engagement_is_fixed"],
+        "engagement_weighted_count": 0.0,
+        "engagement_half_life_days": None,
+        "engagement_release_date": "",
+        "engagement_is_fixed": True,
         "weights": weights,
-        "target_question_count": target_question_count,
         "advanced_question_start_percent": advanced_question_start_percent,
         "advanced_question_types_unlocked": advanced_question_types_unlocked,
     }
@@ -3139,20 +3806,14 @@ def _collection_metrics(course_state: dict, collection: CourseBlockCollection, b
     completed_count = len(completed_events)
     correct_count = sum(1 for event in completed_events if event.get("correct"))
     incorrect_count = max(0, completed_count - correct_count)
-    covered_objective_ids = {
-        int(event["learning_objective_id"])
-        for event in completed_events
-        if event.get("correct") and event.get("learning_objective_id") is not None
-    }
-    total_objective_ids = {
-        objective.pk
-        for block in blocks
-        for objective in block.learning_objectives.all()
-    }
-    total_objective_count = len(total_objective_ids)
-    covered_objective_count = len(covered_objective_ids)
+    coverage_snapshot = coverage_progress_snapshot(
+        _collection_objective_coverage_counts(course_state, collection, block_ids),
+        _collection_objective_targets(blocks),
+    )
+    total_objective_count = int(coverage_snapshot["total_objective_count"])
+    covered_objective_count = int(coverage_snapshot["covered_objective_count"])
     mastery = round((correct_count * 100 / completed_count), 2) if completed_count else 0.0
-    coverage = round((covered_objective_count * 100 / total_objective_count), 2) if total_objective_count else 0.0
+    coverage = float(coverage_snapshot["coverage"])
     return {
         "mastery": mastery,
         "coverage": coverage,
@@ -3186,11 +3847,9 @@ def _course_metrics(course: Course, serialized_blocks: list[dict], block_metric_
             "correct_count": 0,
             "incorrect_count": 0,
             "covered_objective_count": 0,
+            "coverage_progress_count": 0,
+            "coverage_target_count": sum(block["metrics"].get("coverage_target_count", block.get("learning_objective_count", 0)) for block in serialized_blocks),
             "total_objective_count": sum(block.get("learning_objective_count", 0) for block in serialized_blocks),
-            "engagement_weighted_count": 0.0,
-            "combined_target_question_count": 0,
-            "engagement_half_life_days": _engagement_half_life_days(course),
-            "engagement_is_fixed": _engagement_half_life_days(course) is None,
             "weights": weights,
         }
 
@@ -3214,16 +3873,203 @@ def _course_metrics(course: Course, serialized_blocks: list[dict], block_metric_
         "correct_count": sum(block["metrics"]["correct_count"] for block in metric_blocks),
         "incorrect_count": sum(block["metrics"]["incorrect_count"] for block in metric_blocks),
         "covered_objective_count": sum(block["metrics"]["covered_objective_count"] for block in serialized_blocks),
+        "coverage_progress_count": sum(block["metrics"].get("coverage_progress_count", 0) for block in serialized_blocks),
+        "coverage_target_count": sum(block["metrics"].get("coverage_target_count", block.get("learning_objective_count", 0)) for block in serialized_blocks),
         "total_objective_count": sum(block.get("learning_objective_count", 0) for block in serialized_blocks),
-        "engagement_weighted_count": round(sum(block["metrics"]["engagement_weighted_count"] for block in metric_blocks), 4),
-        "combined_target_question_count": sum(block["metrics"]["target_question_count"] for block in metric_blocks),
-        "engagement_half_life_days": _engagement_half_life_days(course),
-        "engagement_is_fixed": all(block["metrics"].get("engagement_is_fixed") for block in metric_blocks),
         "weights": weights,
     }
 
 
-def _course_stats(course_state: dict, serialized_blocks: list[dict], course_metrics: dict) -> dict:
+def _course_certificate_status(serialized_blocks: list[dict], *, download_url: str = "") -> dict[str, object]:
+    metric_blocks = [block for block in serialized_blocks if block.get("counts_in_metrics")]
+    total_block_count = len(metric_blocks)
+    completed_block_count = sum(
+        1
+        for block in metric_blocks
+        if float(block.get("metrics", {}).get("coverage") or 0.0) >= 100.0
+    )
+    eligible = total_block_count > 0 and completed_block_count == total_block_count
+    return {
+        "eligible": eligible,
+        "completed_block_count": completed_block_count,
+        "total_block_count": total_block_count,
+        "download_url": str(download_url or "").strip() if eligible else "",
+    }
+
+
+def _event_response_time_seconds(event: dict) -> float | None:
+    direct_value = event.get("response_time_seconds")
+    if direct_value is not None:
+        try:
+            numeric_value = float(direct_value)
+        except (TypeError, ValueError):
+            numeric_value = None
+        if numeric_value is not None and math.isfinite(numeric_value) and numeric_value >= 0:
+            return numeric_value
+    answered_at = _parsed_preview_datetime(event.get("answered_at"))
+    if answered_at is None:
+        return None
+    return _response_time_seconds(
+        question_presented_at=str(event.get("question_presented_at") or ""),
+        answered_at=answered_at,
+    )
+
+
+def _engagement_question_durations(events: list[dict]) -> tuple[list[float], int]:
+    durations: list[float] = []
+    outlier_count = 0
+    for event in events:
+        duration = _event_response_time_seconds(event)
+        if duration is None:
+            continue
+        if duration > PREVIEW_QUESTION_ENGAGEMENT_MAX_SECONDS:
+            outlier_count += 1
+            continue
+        durations.append(duration)
+    return durations, outlier_count
+
+
+def attach_certificate_download_url(payload: dict, download_url: str = "") -> dict:
+    course = payload.get("course") if isinstance(payload, dict) else None
+    stats = course.get("stats") if isinstance(course, dict) else None
+    certificate = stats.get("certificate") if isinstance(stats, dict) else None
+    if not isinstance(certificate, dict):
+        return payload
+    next_certificate = dict(certificate)
+    next_certificate["download_url"] = str(download_url or "").strip() if next_certificate.get("eligible") else ""
+    stats["certificate"] = next_certificate
+    return payload
+
+
+def _preview_human_join(parts: list[str]) -> str:
+    cleaned = [re.sub(r"\s+", " ", str(part or "")).strip() for part in parts if str(part or "").strip()]
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return cleaned[0]
+    if len(cleaned) == 2:
+        return f"{cleaned[0]} and {cleaned[1]}"
+    return f"{', '.join(cleaned[:-1])}, and {cleaned[-1]}"
+
+
+def _cv_entry_trim_target(text: str, *, max_words: int = 10) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip(" .,:;")
+    cleaned = re.sub(r"^(?:how to|how|the ability to|ability to)\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^(?:the|a|an)\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\s+(?:critically|effectively|appropriately|responsibly|confidently|independently)$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    words = cleaned.split()
+    if len(words) > max_words:
+        cleaned = " ".join(words[:max_words]).rstrip(",;:")
+        words = cleaned.split()
+    return cleaned if len(words) >= 2 else ""
+
+
+def _cv_entry_competency_from_objective(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip(" .,:;")
+    if not cleaned:
+        return ""
+    cleaned = re.sub(r"^(?:students?|learners?)\s+will\s+be\s+able\s+to\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^be\s+able\s+to\s+", "", cleaned, flags=re.IGNORECASE)
+    patterns = (
+        (r"^(?:critically\s+)?(?:evaluate|assess|analyse|analyze|critique)\s+(.+)$", "critical evaluation of {}"),
+        (r"^(?:apply|use|practice)\s+(.+)$", "practical use of {}"),
+        (
+            r"^(?:identify|recogni[sz]e|understand|explain|describe|interpret|outline|discuss|summari[sz]e|compare|explore)\s+(.+)$",
+            "understanding of {}",
+        ),
+        (r"^(?:develop|demonstrate)\s+(.+)$", "{}"),
+    )
+    for pattern, template in patterns:
+        match = re.match(pattern, cleaned, flags=re.IGNORECASE)
+        if not match:
+            continue
+        target = _cv_entry_trim_target(match.group(1))
+        return template.format(target) if target else ""
+    return _cv_entry_trim_target(cleaned)
+
+
+def _cv_entry_competency_from_title(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip(" .,:;")
+    if not cleaned:
+        return ""
+    patterns = (
+        (r"^(?:thinking\s+critically\s+about)\s+(.+)$", "critical thinking about {}"),
+        (r"^(?:using)\s+(.+?)\s+appropriately$", "responsible use of {}"),
+        (r"^(?:introduction|intro)\s+to\s+(.+)$", "{}"),
+        (r"^(?:developing|building)\s+(.+)$", "{}"),
+    )
+    for pattern, template in patterns:
+        match = re.match(pattern, cleaned, flags=re.IGNORECASE)
+        if not match:
+            continue
+        target = _cv_entry_trim_target(match.group(1), max_words=8)
+        return template.format(target) if target else ""
+    return _cv_entry_trim_target(cleaned, max_words=8)
+
+
+def _cv_entry_display_phrase(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return ""
+    return cleaned if cleaned[:1].isupper() else (cleaned[:1].upper() + cleaned[1:])
+
+
+def _cv_entry_sentence_phrase(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return ""
+    first_word = cleaned.split()[0]
+    if first_word.isupper():
+        return cleaned
+    return cleaned if cleaned[:1].islower() else (cleaned[:1].lower() + cleaned[1:])
+
+
+def _course_cv_entry(serialized_blocks: list[dict], *, course_title: str = "", course_summary: str = "") -> dict[str, object]:
+    competencies = []
+    for block in serialized_blocks:
+        objectives = block.get("objectives") or block.get("learning_objectives") or []
+        for objective in objectives:
+            phrase = _cv_entry_competency_from_objective(str(objective.get("text") or ""))
+            if phrase and phrase not in competencies:
+                competencies.append(phrase)
+            if len(competencies) >= PREVIEW_CV_ENTRY_MAX_COMPETENCIES:
+                break
+        if len(competencies) >= PREVIEW_CV_ENTRY_MAX_COMPETENCIES:
+            break
+    if not competencies:
+        competencies = list(PREVIEW_CV_ENTRY_FALLBACK_COMPETENCIES)
+    display_competencies = [_cv_entry_display_phrase(item) for item in competencies if item]
+    sentence_competencies = [_cv_entry_sentence_phrase(item) for item in competencies if item]
+    title = str(course_title or "the course").strip()
+    summary = str(course_summary or "").strip()
+    summary_phrase = _cv_entry_trim_target(summary, max_words=14)
+    detail = f", with a focus on {summary_phrase}" if summary_phrase else ""
+    skills_phrase = _preview_human_join(sentence_competencies)
+    return {
+        "description": "Use this wording as a starting point for your CV, applications or LinkedIn profile.",
+        "entry_text": (
+            f"Completed **{title}**{detail}, demonstrating knowledge and practical capability in {skills_phrase}."
+        ),
+        "competencies_label": "Key skills demonstrated",
+        "competencies": display_competencies,
+        "note": "Adapt this wording to match the skills requested by the placement, job or opportunity.",
+    }
+
+
+def _course_stats(
+    course_state: dict,
+    serialized_blocks: list[dict],
+    course_metrics: dict,
+    *,
+    course_title: str = "",
+    course_summary: str = "",
+    certificate_download_url: str = "",
+) -> dict:
     total_objective_count = sum(block.get("learning_objective_count", 0) for block in serialized_blocks)
     completed_count = int(course_metrics.get("completed_count") or 0)
     correct_count = int(course_metrics.get("correct_count") or 0)
@@ -3234,9 +4080,29 @@ def _course_stats(course_state: dict, serialized_blocks: list[dict], course_metr
         "correct_count": correct_count,
         "incorrect_count": int(course_metrics.get("incorrect_count") or 0),
         "covered_objective_count": int(course_metrics.get("covered_objective_count") or 0),
+        "coverage_progress_count": int(course_metrics.get("coverage_progress_count") or 0),
+        "coverage_target_count": int(course_metrics.get("coverage_target_count") or total_objective_count),
         "total_objective_count": int(course_metrics.get("total_objective_count") or total_objective_count),
         "longest_streak": 0,
+        "average_question_seconds": None,
+        "total_engagement_seconds": None,
+        "timed_question_count": 0,
+        "engagement_question_count": 0,
+        "engagement_outlier_count": 0,
+        "navigation_away_event_count": 0,
+        "coverage_disqualified_answer_count": 0,
     }
+    block_titles_by_id = {
+        int(block.get("id") or 0): str(block.get("title") or "").strip()
+        for block in serialized_blocks
+        if int(block.get("id") or 0) > 0
+    }
+    learning_objectives_by_id: dict[int, dict] = {}
+    for block in serialized_blocks:
+        for objective in block.get("learning_objectives", []):
+            objective_id = int(objective.get("id") or 0)
+            if objective_id > 0:
+                learning_objectives_by_id[objective_id] = objective
 
     dated_events: list[tuple[datetime, int, dict]] = []
     for index, event in enumerate(course_state.get("completed_events", [])):
@@ -3251,12 +4117,19 @@ def _course_stats(course_state: dict, serialized_blocks: list[dict], course_metr
     cumulative_correct = 0
     current_correct_streak = 0
     longest_correct_streak = 0
-    covered_objective_ids: set[int] = set()
+    objective_counts: dict[int, int] = defaultdict(int)
+    objective_targets: dict[int, int] = {}
+    for block in serialized_blocks:
+        coverage_factor = max(1, int(block.get("metrics", {}).get("coverage_factor") or 1))
+        for objective in block.get("learning_objectives", []):
+            objective_id = int(objective.get("id") or 0)
+            if objective_id > 0:
+                objective_targets[objective_id] = coverage_factor
     current_day: date | None = None
 
     def append_timeline_day(day_value: date) -> None:
         mastery = round((cumulative_correct * 100 / cumulative_completed), 2) if cumulative_completed else 0.0
-        coverage = round((len(covered_objective_ids) * 100 / total_objective_count), 2) if total_objective_count else 0.0
+        coverage = float(coverage_progress_snapshot(objective_counts, objective_targets)["coverage"])
         timeline.append(
             {
                 "date": day_value.isoformat(),
@@ -3281,8 +4154,8 @@ def _course_stats(course_state: dict, serialized_blocks: list[dict], course_metr
             current_correct_streak += 1
             longest_correct_streak = max(longest_correct_streak, current_correct_streak)
             objective_id = event.get("learning_objective_id")
-            if objective_id is not None:
-                covered_objective_ids.add(int(objective_id))
+            if objective_id is not None and event.get("coverage_eligible", True) is not False:
+                objective_counts[int(objective_id)] += 1
         else:
             current_correct_streak = 0
 
@@ -3290,6 +4163,67 @@ def _course_stats(course_state: dict, serialized_blocks: list[dict], course_metr
         append_timeline_day(current_day)
 
     summary["longest_streak"] = longest_correct_streak
+    timed_question_durations, engagement_outlier_count = _engagement_question_durations(
+        [event for _answered_at, _index, event in dated_events]
+    )
+    summary["timed_question_count"] = len(timed_question_durations)
+    summary["engagement_question_count"] = len(timed_question_durations)
+    summary["engagement_outlier_count"] = engagement_outlier_count
+    navigation_events = [
+        event
+        for event in course_state.get("navigation_events", [])
+        if isinstance(event, dict) and bool(event.get("coverage_disqualifying", True))
+    ]
+    summary["navigation_away_event_count"] = len(navigation_events)
+    summary["coverage_disqualified_answer_count"] = sum(
+        1
+        for _answered_at, _index, event in dated_events
+        if event.get("coverage_eligible", True) is False
+    )
+    if timed_question_durations:
+        summary["total_engagement_seconds"] = round(sum(timed_question_durations), 2)
+        summary["average_question_seconds"] = round(
+            sum(timed_question_durations) / len(timed_question_durations),
+            2,
+        )
+
+    def navigation_event_sort_key(event: dict) -> datetime:
+        return _parsed_preview_datetime(event.get("occurred_at")) or datetime.min.replace(tzinfo=timezone.get_current_timezone())
+
+    recent_navigation_events = sorted(
+        navigation_events,
+        key=navigation_event_sort_key,
+        reverse=True,
+    )[:PREVIEW_NAVIGATION_EVENT_RECENT_LIMIT]
+    navigation_event_payloads = [
+        {
+            "id": str(event.get("id") or ""),
+            "question_id": int(event.get("question_id") or 0),
+            "block_id": int(event.get("block_id") or 0),
+            "block_title": block_titles_by_id.get(int(event.get("block_id") or 0), ""),
+            "learning_objective_id": int(event.get("learning_objective_id") or 0),
+            "learning_objective_code": str(
+                event.get("learning_objective_code")
+                or learning_objectives_by_id.get(int(event.get("learning_objective_id") or 0), {}).get("code")
+                or ""
+            ),
+            "learning_objective_text": str(
+                event.get("learning_objective_text")
+                or learning_objectives_by_id.get(int(event.get("learning_objective_id") or 0), {}).get("text")
+                or ""
+            ),
+            "question_type": str(event.get("question_type") or ""),
+            "question_type_label": str(event.get("question_type_label") or QuestionBankItem.display_label_for_question_type(str(event.get("question_type") or ""))),
+            "thread_kind": str(event.get("thread_kind") or ""),
+            "thread_id": int(event.get("thread_id") or 0),
+            "event_type": str(event.get("event_type") or "page_hidden"),
+            "occurred_at": str(event.get("occurred_at") or ""),
+            "client_occurred_at": str(event.get("client_occurred_at") or ""),
+            "answered_at": str(event.get("answered_at") or ""),
+            "status": "Feedback given, coverage not awarded." if event.get("answered_at") else "Question was left before answering.",
+        }
+        for event in recent_navigation_events
+    ]
 
     question_type_totals: dict[str, dict[str, int]] = defaultdict(lambda: {"completed_count": 0, "correct_count": 0})
     for _answered_at, _index, event in dated_events:
@@ -3323,24 +4257,37 @@ def _course_stats(course_state: dict, serialized_blocks: list[dict], course_metr
 
     return {
         "summary": summary,
+        "certificate": _course_certificate_status(
+            serialized_blocks,
+            download_url=certificate_download_url,
+        ),
+        "cv_entry": _course_cv_entry(
+            serialized_blocks,
+            course_title=course_title,
+            course_summary=course_summary,
+        ),
         "timeline": timeline,
         "question_type_mastery": question_type_mastery,
+        "navigation_events": {
+            "total_count": len(navigation_events),
+            "recent": navigation_event_payloads,
+        },
         "latest_answered_at": dated_events[-1][0].isoformat() if dated_events else "",
     }
 
 
 def _covered_objective_ids(course_state: dict, block: CourseBlock) -> set[int]:
-    return {
-        int(event["learning_objective_id"])
-        for event in course_state.get("completed_events", [])
-        if int(event["block_id"]) == block.pk and event["correct"] and event.get("learning_objective_id") is not None
-    }
+    return _covered_objective_ids_from_counts(
+        _block_objective_coverage_counts(course_state, block),
+        _block_objective_targets(block),
+    )
 
 
 def _serialized_transcript(
     course_state: dict,
     transcript: list[dict],
     block: CourseBlock | None = None,
+    collection: CourseBlockCollection | None = None,
     *,
     welcome_title: str = "",
 ) -> list[dict]:
@@ -3354,28 +4301,44 @@ def _serialized_transcript(
         for question in QuestionBankItem.objects.filter(pk__in=question_ids).select_related("learning_objective")
     }
     serialized_messages = []
-    for message in transcript:
+    for index, message in enumerate(transcript):
         message_payload = dict(message)
         replacement_title = welcome_title or (block.title if block is not None else "")
+        is_legacy_first_assistant_text = (
+            index == 0
+            and message_payload.get("role") == "assistant"
+            and message_payload.get("kind") == "text"
+        )
         if (
             message_payload.get("role") == "assistant"
             and message_payload.get("kind") == "text"
             and (
-                message_payload.get("is_block_welcome")
+                is_legacy_first_assistant_text
+                or message_payload.get("is_course_help")
+                or message_payload.get("is_block_welcome")
                 or message_payload.get("is_collection_welcome")
                 or (replacement_title and str(message_payload.get("text") or "").startswith(f"Welcome to {replacement_title}."))
             )
         ):
-            message_payload["text"] = _welcome_message_text(replacement_title)
-            if message_payload.get("is_collection_welcome"):
+            if message_payload.get("is_course_help"):
+                message_payload["text"] = _course_welcome_help_text(_preview_course_for_block(block) if block is not None else None)
+                message_payload["is_course_help"] = True
+            elif message_payload.get("is_collection_welcome"):
+                if collection is not None:
+                    message_payload["text"] = _collection_welcome_message_text(collection, replacement_title)
+                else:
+                    message_payload["text"] = _welcome_message_text(replacement_title)
                 message_payload["is_collection_welcome"] = True
             else:
+                message_payload["text"] = _block_welcome_message_text(block) if block is not None else _welcome_message_text(replacement_title)
                 message_payload["is_block_welcome"] = True
-            message_payload["inline_cta_label"] = "Test Mode"
+            message_payload["welcome_quiz_cta_label"] = PREVIEW_WELCOME_QUIZ_CTA_LABEL
+            message_payload["resource_cta_label"] = _block_welcome_resource_cta_label(block) if block is not None else ""
         if message_payload.get("kind") == "question":
             question = questions_by_id.get(int(message_payload.get("question_id") or 0))
             if question is not None:
-                message_payload.setdefault("further_study_questions", further_study_questions_for_question(question))
+                message_payload["block_id"] = question.block_id
+                message_payload["further_study_questions"] = further_study_questions_for_question(question)
                 message_payload.setdefault("is_coding_question", question.is_coding_question)
                 message_payload.setdefault("coding_language", question.coding_language)
                 message_payload.setdefault("coding_question_kind", question.coding_question_kind)
@@ -3399,10 +4362,12 @@ def serialize_preview_state(
     *,
     active_block_id=None,
     active_thread_kind: str | None = None,
-    active_thread_id: int | None = None,
+    active_thread_id: int | str | None = None,
     project_enrollment=None,
     include_projects: bool = True,
+    prefer_welcome_thread: bool = False,
 ) -> dict:
+    requested_active_block_id = active_block_id
     course_state = _course_state(request, course)
     blocks = _preview_blocks(course)
     active_block_id = active_block_id or (_first_active_block(course).pk if blocks else None)
@@ -3418,7 +4383,13 @@ def serialize_preview_state(
     for block in blocks:
         transcript = _ensure_block_transcript(course_state, block)
         objectives = list(block.learning_objectives.all())
-        covered_objective_ids = _covered_objective_ids(course_state, block)
+        resources = list(block.resources.all())
+        objective_coverage_counts = _block_objective_coverage_counts(course_state, block)
+        coverage_factor = max(1, int(block.practice_coverage_factor or 1))
+        covered_objective_ids = _covered_objective_ids_from_counts(
+            objective_coverage_counts,
+            {objective.pk: coverage_factor for objective in objectives},
+        )
         block_metrics = _block_metrics(course_state, block)
         released = block.is_available()
         pre_engagement_enabled = bool(getattr(course.config, "allow_pre_engagement", False))
@@ -3435,17 +4406,26 @@ def serialize_preview_state(
                         "code": objective.code,
                         "text": objective.text,
                         "covered": objective.pk in covered_objective_ids,
+                        "coverage_progress_count": min(objective_coverage_counts.get(int(objective.pk), 0), coverage_factor),
+                        "coverage_target_count": coverage_factor,
                         "assistant_guidance": sanitize_assistant_guidance(objective.assistant_guidance),
                         "has_guardrail": bool(sanitize_assistant_guidance(objective.assistant_guidance)),
                     }
                     for objective in objectives
+                ],
+                "resources": [
+                    {
+                        "id": resource.pk,
+                        "citation": resource.citation,
+                        "hyperlink": resource.hyperlink,
+                    }
+                    for resource in resources
                 ],
                 "available_from": block.available_from.isoformat(),
                 "available_from_label": f"{block.available_from.day} {block.available_from:%b %Y}",
                 "is_available": _block_is_accessible(course, block),
                 "counts_in_metrics": released or (pre_engagement_enabled and block_metrics["completed_count"] > 0),
                 "learning_objective_count": len(objectives),
-                "target_question_count": block.preview_target_question_count,
                 "available_manual_question_types": _manual_preview_question_types(block),
                 "has_pending_question": bool(pending_questions.get(str(block.pk))),
                 "transcript": _serialized_transcript(course_state, transcript, block, welcome_title=block.title),
@@ -3456,6 +4436,7 @@ def serialize_preview_state(
         course_metric_pairs.append({"block": block, "metrics": block_metrics})
     serialized_collections = []
     for collection in CourseBlockCollection.objects.filter(course=course).prefetch_related("blocks").order_by("created_at", "pk"):
+        collection._preview_course = course
         collection_blocks = _collection_blocks_for_preview(course, collection, blocks)
         if not collection_blocks:
             continue
@@ -3484,6 +4465,7 @@ def serialize_preview_state(
                 "transcript": _serialized_transcript(
                     course_state,
                     transcript,
+                    collection=collection,
                     welcome_title=collection.title,
                 ),
                 "metrics": metrics,
@@ -3494,15 +4476,35 @@ def serialize_preview_state(
         )
     course_metrics = _course_metrics(course, serialized_blocks, course_metric_pairs)
     request.session.modified = True
-    resolved_thread_kind = active_thread_kind or PREVIEW_BLOCK_THREAD_KIND
-    resolved_thread_id = active_thread_id or active_block_id
+    course_help_thread = _course_help_thread_payload(course)
+    if active_thread_kind is not None:
+        resolved_thread_kind = active_thread_kind
+        resolved_thread_id = active_thread_id if active_thread_id is not None else active_block_id
+    elif prefer_welcome_thread and requested_active_block_id is None and course_help_thread:
+        resolved_thread_kind = PREVIEW_WELCOME_THREAD_KIND
+        resolved_thread_id = 0
+    else:
+        resolved_thread_kind = PREVIEW_BLOCK_THREAD_KIND
+        resolved_thread_id = active_block_id
     return {
         "course": {
             "id": course.pk,
             "title": course.title,
             "summary": course.summary,
+            "order_topics_by_most_recent": _course_orders_topics_by_most_recent(course),
+            "auto_question_advance": {
+                "enabled": _course_auto_generate_next_question_after_feedback(course),
+                "mean_wait_seconds": _course_auto_next_question_wait_mean_seconds(course),
+            },
             "metrics": course_metrics,
-            "stats": _course_stats(course_state, serialized_blocks, course_metrics),
+            "stats": _course_stats(
+                course_state,
+                serialized_blocks,
+                course_metrics,
+                course_title=course.title,
+                course_summary=course.summary,
+            ),
+            "help_thread": course_help_thread,
         },
         "active_block_id": active_block_id,
         "active_thread_kind": resolved_thread_kind,
@@ -3510,3 +4512,16 @@ def serialize_preview_state(
         "blocks": serialized_blocks,
         "collections": serialized_collections,
     }
+
+
+def reset_preview_state(request, course: Course, *, active_block_id=None, prefer_welcome_thread: bool = False) -> dict:
+    preview_root = request.session.setdefault(PREVIEW_SESSION_KEY, {})
+    preview_root[str(course.pk)] = _empty_course_state()
+    request.session[PREVIEW_SESSION_KEY] = preview_root
+    request.session.modified = True
+    return serialize_preview_state(
+        request,
+        course,
+        active_block_id=active_block_id,
+        prefer_welcome_thread=prefer_welcome_thread,
+    )
