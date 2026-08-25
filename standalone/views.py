@@ -1,32 +1,55 @@
-import json
 import csv
+import copy
+import hashlib
+import html
+import hmac
+import json
+import logging
+import secrets
 from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 import re
-from urllib.parse import quote, urlencode, urlsplit
+from types import SimpleNamespace
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import authenticate, login
+from django.contrib.auth.hashers import check_password
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LogoutView
 from django import forms
+from django.core.cache import cache
 from django.core import signing
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Avg, Count, Prefetch, Q
 from django.http import FileResponse, Http404, HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils.dateparse import parse_datetime
 from django.utils import timezone
 from django.views.decorators.clickjacking import xframe_options_exempt
-from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
+
+logger = logging.getLogger(__name__)
+
+_JSON_REQUEST_MISSING = object()
+_JSON_REQUEST_INVALID = object()
+_JSON_REQUEST_CACHE_ATTR = "_cached_json_request_data"
+RESPONSIVE_EMBED_IFRAME_STYLE = (
+    "display: block; overflow: hidden; background: #ffffff; border: 0px none currentcolor; "
+    "width: 100%; max-width: 100%; margin: 0; padding: 0; "
+    "height: calc(100svh - 4px); height: calc(100dvh - 4px); min-height: 0; max-height: calc(100dvh - 4px);"
+)
+RESPONSIVE_EMBED_WRAPPER_STYLE = "display: block; width: 100%; margin: 0; padding: 0; line-height: 0;"
 
 from standalone.forms import (
     BlockAvailableFromInlineForm,
     BlockConfigForm,
     BlockProjectCreateForm,
     BlockProjectEditForm,
+    BlockResourceForm,
     BlockSummaryInlineForm,
     BlockTitleInlineForm,
     ContentAssetForm,
@@ -54,6 +77,7 @@ from standalone.forms import (
 from standalone.models import (
     BlockConfig,
     BlockProject,
+    BlockResource,
     ContentAsset,
     Course,
     CourseAllowedEmail,
@@ -83,6 +107,7 @@ from standalone.models import (
     ValidationPack,
 )
 from standalone.services.content import (
+    archive_block_questions,
     delete_block_and_resequence,
     delete_learning_objective_and_resequence,
     move_course_block,
@@ -91,6 +116,7 @@ from standalone.services.content import (
     refresh_learning_objective_symbol_heuristics,
     regenerate_block_descriptions_and_objectives,
     regenerate_course_descriptions_and_objectives,
+    restore_archived_block_questions_for_objectives,
     summarize_block_content,
 )
 from standalone.services.course_imports import (
@@ -104,6 +130,14 @@ from standalone.services.course_imports import (
     resume_course_import,
     retry_failed_course_import_chapters,
 )
+from standalone.services.certificate_pdf import build_course_certificate_pdf
+from standalone.services.course_feedback import (
+    course_feedback_export_rows,
+    course_feedback_summary,
+    serialize_feedback_thread,
+    start_feedback_flow,
+    submit_feedback_answer,
+)
 from standalone.services.demo_mode import (
     cancel_demo_validation_practice,
     confirm_demo_validation_practice,
@@ -114,6 +148,7 @@ from standalone.services.demo_mode import (
     ensure_demo_access,
     get_or_create_demo_validation_session,
     new_demo_visitor_key,
+    record_demo_preview_navigation_event,
     record_demo_access_hit,
     reset_demo_preview_state,
     request_demo_preview_quiz,
@@ -140,8 +175,11 @@ from standalone.services.practice_validation import released_validation_pool_cou
 from standalone.services.notifications import send_logged_email
 from standalone.services.preview import (
     PREVIEW_COLLECTION_THREAD_KIND,
+    PREVIEW_SESSION_KEY,
+    attach_certificate_download_url,
     draft_preview_collection_written_answer,
     draft_preview_written_answer,
+    _empty_course_state,
     flag_preview_collection_question,
     flag_preview_question,
     regenerate_preview_collection_numeric_feedback,
@@ -149,6 +187,7 @@ from standalone.services.preview import (
     reset_preview_state,
     request_preview_collection_quiz,
     request_preview_quiz,
+    record_preview_navigation_event,
     save_preview_objective_guardrail,
     send_preview_collection_chat_message,
     send_preview_chat_message,
@@ -207,6 +246,7 @@ from standalone.services.questions import generate_question_banks
 from standalone.services.student_practice import (
     draft_student_practice_written_answer,
     flag_student_practice_question,
+    record_student_practice_navigation_event,
     regenerate_student_practice_numeric_feedback,
     request_student_practice_quiz,
     send_student_practice_chat_message,
@@ -257,6 +297,10 @@ def _is_teacher(user: User) -> bool:
 
 def _is_student(user: User) -> bool:
     return user.is_authenticated and user.role == User.Role.STUDENT
+
+
+def _is_internal_admin(user: User) -> bool:
+    return user.is_authenticated and (user.role == User.Role.INTERNAL or user.is_superuser)
 
 
 def _celery_is_enabled() -> bool:
@@ -403,6 +447,40 @@ def _teacher_course_or_404(user: User, course_id: int) -> Course:
     return get_object_or_404(queryset.select_related("config", "teacher"), pk=course_id)
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def _internal_course_or_404(user: User, course_id: int) -> Course:
+    if not _is_internal_admin(user):
+        raise Http404
+    return get_object_or_404(Course.objects.select_related("config", "teacher"), pk=course_id)
+
+
 def _teacher_block_or_404(user: User, block_id: int) -> CourseBlock:
     block = get_object_or_404(CourseBlock.objects.select_related("course"), pk=block_id)
     _teacher_course_or_404(user, block.course_id)
@@ -413,6 +491,14 @@ def _teacher_project_or_404(user: User, project_id: int) -> BlockProject:
     project = get_object_or_404(BlockProject.objects.select_related("block__course"), pk=project_id)
     _teacher_course_or_404(user, project.block.course_id)
     return project
+
+
+def _teacher_resource_or_404(user: User, resource_id: int) -> BlockResource:
+    resource = get_object_or_404(BlockResource.objects.select_related("block__course"), pk=resource_id)
+    _teacher_course_or_404(user, resource.block.course_id)
+    return resource
+
+
 
 
 def _student_enrollment_or_404(user: User, course_id: int) -> Enrollment:
@@ -670,6 +756,55 @@ def course_detail(request: HttpRequest, course_id: int) -> HttpResponse:
 
 
 @login_required
+def course_feedback_summary_view(request: HttpRequest, course_id: int) -> HttpResponse:
+    if not _is_teacher(request.user):
+        raise Http404
+    course = _teacher_course_or_404(request.user, course_id)
+    context = {
+        "course": course,
+        **course_feedback_summary(course),
+    }
+    return render(request, "standalone/course_feedback_summary.html", context)
+
+
+@login_required
+def course_feedback_export(request: HttpRequest, course_id: int) -> HttpResponse:
+    if not _is_teacher(request.user):
+        raise Http404
+    course = _teacher_course_or_404(request.user, course_id)
+    response = HttpResponse(content_type="text/csv")
+    response["Content-Disposition"] = f'attachment; filename="{course.slug}-feedback-responses.csv"'
+    writer = csv.writer(response)
+    writer.writerow(
+        [
+            "course",
+            "prompt_order",
+            "prompt_key",
+            "prompt_type",
+            "prompt_text",
+            "likert_value",
+            "likert_label",
+            "text_response",
+            "skipped",
+            "flow_version",
+            "submitted_at",
+        ]
+    )
+    for row in course_feedback_export_rows(course):
+        writer.writerow(row)
+    return response
+
+
+@login_required
+
+
+@transaction.atomic
+
+
+@login_required
+
+
+@login_required
 def course_delete(request: HttpRequest, course_id: int) -> HttpResponse:
     if request.method != "POST" or not _is_teacher(request.user):
         raise Http404
@@ -768,6 +903,19 @@ def _ensure_course_config(course: Course) -> tuple[CourseConfig, bool]:
         raise
 
 
+def _course_calculator_enabled(course: Course) -> bool:
+    config, _ = _ensure_course_config(course)
+    return bool(config.calculator_enabled)
+
+
+def _preview_supports_manual_question_type(preview_state: dict, question_type: str) -> bool:
+    conversations = list(preview_state.get("blocks") or []) + list(preview_state.get("collections") or [])
+    return any(
+        question_type in list(conversation.get("available_manual_question_types") or [])
+        for conversation in conversations
+    )
+
+
 def _course_detail_context(
     course: Course,
     *,
@@ -784,6 +932,18 @@ def _course_detail_context(
         .annotate(
             asset_count=Count("assets", distinct=True),
             objective_count=Count("learning_objectives", distinct=True),
+            question_count=Count("question_bank_items", distinct=True),
+            active_question_count=Count(
+                "question_bank_items",
+                filter=~Q(question_bank_items__status=QuestionBankItem.Status.ARCHIVED),
+                distinct=True,
+            ),
+            archived_question_count=Count(
+                "question_bank_items",
+                filter=Q(question_bank_items__status=QuestionBankItem.Status.ARCHIVED),
+                distinct=True,
+            ),
+            resource_count=Count("resources", distinct=True),
             approved_question_count=Count(
                 "question_bank_items",
                 filter=Q(question_bank_items__status=QuestionBankItem.Status.APPROVED),
@@ -796,6 +956,7 @@ def _course_detail_context(
             "learning_objectives",
             "learning_objectives__corrections__created_by",
             "projects__assignments",
+            "resources",
         )
     )
     _attach_course_practice_average(course)
@@ -812,11 +973,16 @@ def _course_detail_context(
             block_config = BlockConfig(block=block)
         block.block_config_form = BlockConfigForm(instance=block_config, prefix=f"block-{block.pk}")
         block.project_create_form = BlockProjectCreateForm(prefix=f"project-create-{block.pk}")
+        block.resource_create_form = BlockResourceForm(prefix=f"resource-create-{block.pk}")
         block.projects_for_course_detail = []
         for project in block.projects.all():
             project.edit_form = BlockProjectEditForm(instance=project, prefix=f"project-{project.pk}")
             project.assignment_count = project.assignments.count()
             block.projects_for_course_detail.append(project)
+        block.resources_for_course_detail = []
+        for resource in block.resources.all():
+            resource.edit_form = BlockResourceForm(instance=resource, prefix=f"resource-{resource.pk}")
+            block.resources_for_course_detail.append(resource)
         return_to = f"{reverse('standalone:course_detail', args=[course.pk])}#assets-content-{block.pk}"
         block.upload_url = f"{reverse('standalone:asset_upload', args=[block.pk])}?next={quote(return_to, safe='/:?=&')}"
 
@@ -1014,6 +1180,66 @@ def _demo_validation_practice_url(
     )
 
 
+def _certificate_download_filename(course: Course) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", str(course.title or "")).strip("-").lower()
+    if not slug:
+        slug = f"course-{course.pk}"
+    return f"foreverphysics-certificate-{slug}.pdf"
+
+
+def _pdf_download_response(pdf_bytes: bytes, *, filename: str) -> HttpResponse:
+    response = HttpResponse(pdf_bytes, content_type="application/pdf")
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return response
+
+
+def _certificate_eligible(preview_state: dict) -> bool:
+    return bool(
+        preview_state.get("course", {})
+        .get("stats", {})
+        .get("certificate", {})
+        .get("eligible")
+    )
+
+
+def _demo_certificate_download_url(
+    access: CourseDemoAccess,
+    *,
+    embed: bool = False,
+    origin_token: str | None = None,
+) -> str:
+    return (
+        f"{reverse('standalone:demo_practice_certificate', args=[access.token])}"
+        f"{_demo_query_string(embed=embed, origin_token=origin_token)}"
+    )
+
+
+def _demo_preview_certificate_url_for_request(request: HttpRequest, access: CourseDemoAccess) -> str:
+    embed_mode = _demo_embed_mode(request)
+    origin_token = _demo_embed_origin_token_for_request(request, access) if embed_mode else ""
+    return _demo_certificate_download_url(access, embed=embed_mode, origin_token=origin_token)
+
+
+def _attach_demo_certificate_url(payload: dict, request: HttpRequest, access: CourseDemoAccess) -> dict:
+    payload = attach_certificate_download_url(payload, _demo_preview_certificate_url_for_request(request, access))
+    certificate = (
+        payload.get("course", {})
+        .get("stats", {})
+        .get("certificate")
+    )
+    if isinstance(certificate, dict):
+        total_block_count = max(
+            1,
+            int(certificate.get("total_block_count") or 0),
+            int(certificate.get("completed_block_count") or 0),
+        )
+        certificate["eligible"] = True
+        certificate["completed_block_count"] = total_block_count
+        certificate["total_block_count"] = total_block_count
+        certificate["download_url"] = _demo_preview_certificate_url_for_request(request, access)
+    return payload
+
+
 def _demo_validation_state_with_practice_return(
     session_state: dict,
     access: CourseDemoAccess,
@@ -1051,8 +1277,8 @@ def _demo_validation_state_with_practice_return(
 def _demo_iframe_snippet(request: HttpRequest, access: CourseDemoAccess) -> str:
     src = request.build_absolute_uri(_demo_practice_url(access, embed=True))
     return (
-        f'<iframe src="{src}" title="{access.course.title} demo" '
-        'width="100%" height="900" style="border:0;overflow:hidden;background:#fff;" loading="lazy"></iframe>'
+        f'<div style="{RESPONSIVE_EMBED_WRAPPER_STYLE}"><iframe src="{src}" title="{access.course.title} demo" '
+        f'width="100%" height="1200" style="{RESPONSIVE_EMBED_IFRAME_STYLE}" loading="lazy"></iframe></div>'
     )
 
 
@@ -1066,6 +1292,165 @@ def _demo_access_context(request: HttpRequest, access: CourseDemoAccess) -> dict
     }
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def _apply_no_store(response: HttpResponse) -> HttpResponse:
+    response["Cache-Control"] = "no-store"
+    response["Pragma"] = "no-cache"
+    response["Expires"] = "0"
+    return response
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 def _demo_access_or_404(token) -> CourseDemoAccess:
     access = get_object_or_404(
         CourseDemoAccess.objects.select_related("course", "course__config"),
@@ -1075,6 +1460,68 @@ def _demo_access_or_404(token) -> CourseDemoAccess:
     if not access.course.config.demo_enabled:
         raise Http404
     return access
+
+
+@login_required
+
+
+@login_required
+
+
+@login_required
+
+
+@ensure_csrf_cookie
+@xframe_options_exempt
+
+
+@csrf_exempt
+
+
+@csrf_exempt
+
+
+@csrf_exempt
+
+
+@csrf_exempt
+
+
+@csrf_exempt
+
+
+@csrf_exempt
+
+
+
+
+
+
+
+
+@ensure_csrf_cookie
+@xframe_options_exempt
+
+
+@csrf_exempt
+@xframe_options_exempt
+
+
+@ensure_csrf_cookie
+@xframe_options_exempt
+
+
+
+
+
+
+@csrf_exempt
+
+
+@csrf_exempt
+
+
+@xframe_options_exempt
 
 
 def _student_sidebar_validation_booking_url(enrollment: Enrollment) -> str:
@@ -1516,6 +1963,56 @@ def block_project_archive_view(request: HttpRequest, project_id: int) -> HttpRes
 
 
 @login_required
+def block_resource_create(request: HttpRequest, block_id: int) -> HttpResponse:
+    if request.method != "POST" or not _is_teacher(request.user):
+        raise Http404
+    block = _teacher_block_or_404(request.user, block_id)
+    form = BlockResourceForm(request.POST, prefix=f"resource-create-{block.pk}")
+    if not form.is_valid():
+        context = _course_detail_context(block.course, request=request)
+        for context_block in context["blocks"]:
+            if context_block.pk == block.pk:
+                context_block.resource_create_form = form
+        return render(request, "standalone/course_detail.html", context, status=400)
+
+    resource = form.save(commit=False)
+    resource.block = block
+    resource.save()
+    messages.success(request, f"Added resource to {block.title}.")
+    return redirect(_course_detail_anchor_url(block.course, f"resources-content-{block.pk}"))
+
+
+@login_required
+def block_resource_update(request: HttpRequest, resource_id: int) -> HttpResponse:
+    if request.method != "POST" or not _is_teacher(request.user):
+        raise Http404
+    resource = _teacher_resource_or_404(request.user, resource_id)
+    form = BlockResourceForm(request.POST, instance=resource, prefix=f"resource-{resource.pk}")
+    if not form.is_valid():
+        context = _course_detail_context(resource.block.course, request=request)
+        for context_block in context["blocks"]:
+            for context_resource in getattr(context_block, "resources_for_course_detail", []):
+                if context_resource.pk == resource.pk:
+                    context_resource.edit_form = form
+        return render(request, "standalone/course_detail.html", context, status=400)
+
+    form.save()
+    messages.success(request, "Resource updated.")
+    return redirect(_course_detail_anchor_url(resource.block.course, f"resources-content-{resource.block.pk}"))
+
+
+@login_required
+def block_resource_delete(request: HttpRequest, resource_id: int) -> HttpResponse:
+    if request.method != "POST" or not _is_teacher(request.user):
+        raise Http404
+    resource = _teacher_resource_or_404(request.user, resource_id)
+    block = resource.block
+    resource.delete()
+    messages.success(request, "Resource deleted.")
+    return redirect(_course_detail_anchor_url(block.course, f"resources-content-{block.pk}"))
+
+
+@login_required
 def block_project_results_export(request: HttpRequest, block_id: int) -> HttpResponse:
     if not _is_teacher(request.user):
         raise Http404
@@ -1633,6 +2130,7 @@ def update_course_config_field(request: HttpRequest, course_id: int, field_name:
     )
 
 
+@ensure_csrf_cookie
 @login_required
 def student_preview(request: HttpRequest, course_id: int) -> HttpResponse:
     if not _is_teacher(request.user):
@@ -1644,7 +2142,12 @@ def student_preview(request: HttpRequest, course_id: int) -> HttpResponse:
         if requested_block_id > 0
         else None
     )
-    preview_state = serialize_preview_state(request, course, active_block_id=active_block_id)
+    preview_state = serialize_preview_state(
+        request,
+        course,
+        active_block_id=active_block_id,
+        prefer_welcome_thread=True,
+    )
     return render(
         request,
         "standalone/student_preview.html",
@@ -1661,17 +2164,109 @@ def student_preview(request: HttpRequest, course_id: int) -> HttpResponse:
             "validation_entry_url": reverse("standalone:preview_student_validate", args=[course.pk]),
             "validation_sidebar_cta": _preview_practice_validation_sidebar_cta(request, course),
             "practice_preview_mode": "student-preview",
+            "calculator_enabled": _course_calculator_enabled(course),
+            "numeric_quiz_option_enabled": _preview_supports_manual_question_type(
+                preview_state,
+                QuestionBankItem.QuestionType.NUM,
+            ),
         },
     )
 
 
+def _request_content_length(request: HttpRequest) -> int:
+    try:
+        return int(request.META.get("CONTENT_LENGTH") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _maybe_dechunk_request_body(raw_body: bytes) -> bytes:
+    if not raw_body or b"\r\n" not in raw_body:
+        return raw_body
+
+    cursor = 0
+    decoded = bytearray()
+    while True:
+        line_end = raw_body.find(b"\r\n", cursor)
+        if line_end < 0:
+            return raw_body
+        size_token = raw_body[cursor:line_end].split(b";", 1)[0].strip()
+        if not size_token:
+            return raw_body
+        try:
+            chunk_size = int(size_token, 16)
+        except ValueError:
+            return raw_body
+        cursor = line_end + 2
+        if chunk_size == 0:
+            return bytes(decoded)
+        if len(raw_body) < cursor + chunk_size + 2:
+            return raw_body
+        decoded.extend(raw_body[cursor:cursor + chunk_size])
+        cursor += chunk_size
+        if raw_body[cursor:cursor + 2] != b"\r\n":
+            return raw_body
+        cursor += 2
+
+
+def _parse_json_request_object(request: HttpRequest):
+    cached = getattr(request, _JSON_REQUEST_CACHE_ATTR, None)
+    if cached is not None:
+        return cached
+
+    raw_body = b""
+    content_length = _request_content_length(request)
+    if content_length > 0:
+        try:
+            raw_body = request.body
+        except OSError:
+            setattr(request, _JSON_REQUEST_CACHE_ATTR, _JSON_REQUEST_INVALID)
+            return _JSON_REQUEST_INVALID
+    else:
+        stream = request.META.get("wsgi.input")
+        if stream is not None:
+            try:
+                raw_body = stream.read() or b""
+            except OSError:
+                setattr(request, _JSON_REQUEST_CACHE_ATTR, _JSON_REQUEST_INVALID)
+                return _JSON_REQUEST_INVALID
+        if raw_body:
+            raw_body = _maybe_dechunk_request_body(raw_body)
+
+    if not raw_body:
+        setattr(request, _JSON_REQUEST_CACHE_ATTR, _JSON_REQUEST_MISSING)
+        return _JSON_REQUEST_MISSING
+
+    try:
+        parsed = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        logger.warning(
+            "Invalid JSON request body for %s %s (content_type=%s, content_length=%s, transfer_encoding=%s)",
+            request.method,
+            request.path,
+            request.content_type or "",
+            request.META.get("CONTENT_LENGTH", ""),
+            request.META.get("HTTP_TRANSFER_ENCODING") or request.META.get("TRANSFER_ENCODING") or "",
+        )
+        setattr(request, _JSON_REQUEST_CACHE_ATTR, _JSON_REQUEST_INVALID)
+        return _JSON_REQUEST_INVALID
+
+    if not isinstance(parsed, dict):
+        setattr(request, _JSON_REQUEST_CACHE_ATTR, _JSON_REQUEST_INVALID)
+        return _JSON_REQUEST_INVALID
+
+    setattr(request, _JSON_REQUEST_CACHE_ATTR, parsed)
+    return parsed
+
+
 def _preview_payload(request: HttpRequest, course: Course, block: CourseBlock, action: str) -> JsonResponse:
     collection = None
-    if request.body and "application/json" in (request.content_type or ""):
-        try:
-            request_data = json.loads(request.body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
+    request_data = _parse_json_request_object(request)
+    if action == "quiz" and request_data is _JSON_REQUEST_INVALID:
+        request_data = _JSON_REQUEST_MISSING
+    if request_data is _JSON_REQUEST_INVALID:
+        return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
+    if request_data is not _JSON_REQUEST_MISSING:
         if (
             str(request_data.get("thread_kind") or "").strip().lower() == PREVIEW_COLLECTION_THREAD_KIND
             and int(request_data.get("thread_id") or 0) > 0
@@ -1716,12 +2311,27 @@ def _preview_payload(request: HttpRequest, course: Course, block: CourseBlock, a
         return JsonResponse({"ok": True, "preview": payload})
 
     if action == "reset":
-        payload = reset_preview_state(request, course)
+        payload = reset_preview_state(request, course, prefer_welcome_thread=True)
         return JsonResponse({"ok": True, "preview": payload})
 
     if request_data is None:
         return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
     data = request_data
+
+    if action == "navigation_event":
+        question_id = int(data.get("question_id") or 0)
+        payload = record_preview_navigation_event(
+            request,
+            course,
+            block,
+            question_id,
+            thread_kind=str(data.get("thread_kind") or "").strip().lower(),
+            thread_id=data.get("thread_id"),
+            event_type=str(data.get("event_type") or "").strip(),
+            client_occurred_at=str(data.get("client_occurred_at") or "").strip(),
+            collection=collection,
+        )
+        return JsonResponse({"ok": True, "preview": payload})
 
     if action in {"project_open", "project_chat", "project_submit"}:
         project_id = int(data.get("project_id") or 0)
@@ -1873,6 +2483,7 @@ def update_learning_objective(request: HttpRequest, objective_id: int) -> JsonRe
             )
         )
         updated_objective = refresh_learning_objective_symbol_heuristics(updated_objective, context_text)
+        restore_archived_block_questions_for_objectives(updated_objective.block)
     value = getattr(updated_objective, field_name)
     display_value = value or ("No assistant guidance yet." if field_name == "assistant_guidance" else "")
     return JsonResponse({"ok": True, "value": value, "display_value": display_value, "raw_value": value})
@@ -2351,11 +2962,10 @@ def demo_embed_origin_token(request: HttpRequest, token) -> JsonResponse:
 
 def _demo_preview_payload(access: CourseDemoAccess, block: CourseBlock, action: str, request: HttpRequest) -> JsonResponse:
     collection = None
-    if request.body and "application/json" in (request.content_type or ""):
-        try:
-            request_data = json.loads(request.body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
+    request_data = _parse_json_request_object(request)
+    if request_data is _JSON_REQUEST_INVALID:
+        return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
+    if request_data is not _JSON_REQUEST_MISSING:
         if (
             str(request_data.get("thread_kind") or "").strip().lower() == PREVIEW_COLLECTION_THREAD_KIND
             and int(request_data.get("thread_id") or 0) > 0
@@ -2366,6 +2976,9 @@ def _demo_preview_payload(access: CourseDemoAccess, block: CourseBlock, action: 
             )
     else:
         request_data = None
+
+    def preview_response(payload: dict) -> JsonResponse:
+        return JsonResponse({"ok": True, "preview": _attach_demo_certificate_url(payload, request, access)})
 
     if action == "quiz":
         requested_question_type = None
@@ -2389,11 +3002,24 @@ def _demo_preview_payload(access: CourseDemoAccess, block: CourseBlock, action: 
             )
         except ValueError as error:
             return JsonResponse({"ok": False, "error": str(error)}, status=400)
-        return JsonResponse({"ok": True, "preview": payload})
+        return preview_response(payload)
 
     if request_data is None:
         return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
     data = request_data
+
+    if action == "navigation_event":
+        payload = record_demo_preview_navigation_event(
+            access,
+            block,
+            int(data.get("question_id") or 0),
+            thread_kind=str(data.get("thread_kind") or "").strip().lower(),
+            thread_id=data.get("thread_id"),
+            event_type=str(data.get("event_type") or "").strip(),
+            client_occurred_at=str(data.get("client_occurred_at") or "").strip(),
+            collection=collection,
+        )
+        return preview_response(payload)
 
     if action == "answer":
         selected_answers = data.get("answers")
@@ -2410,7 +3036,7 @@ def _demo_preview_payload(access: CourseDemoAccess, block: CourseBlock, action: 
             collection=collection,
             answer_text=answer_text,
         )
-        return JsonResponse({"ok": True, "preview": payload})
+        return preview_response(payload)
     if action == "draft_answer":
         question_id = int(data.get("question_id") or 0)
         answer_text = str(data.get("answer_text", "")).strip()
@@ -2427,13 +3053,14 @@ def _demo_preview_payload(access: CourseDemoAccess, block: CourseBlock, action: 
         if not question:
             return JsonResponse({"ok": False, "error": "Please enter a course question first."}, status=400)
         payload = send_demo_preview_chat_message(access, block, question, collection=collection)
-        return JsonResponse({"ok": True, "preview": payload})
+        return preview_response(payload)
     if action == "reset":
         payload = reset_demo_preview_state(access)
-        return JsonResponse({"ok": True, "preview": payload})
+        return preview_response(payload)
     raise Http404
 
 
+@ensure_csrf_cookie
 @xframe_options_exempt
 def demo_practice(request: HttpRequest, token) -> HttpResponse:
     access = _demo_access_or_404(token)
@@ -2448,9 +3075,14 @@ def demo_practice(request: HttpRequest, token) -> HttpResponse:
         if requested_block_id > 0
         else None
     )
-    preview_state = serialize_demo_preview_state(access, active_block_id=active_block_id)
+    preview_state = serialize_demo_preview_state(
+        access,
+        active_block_id=active_block_id,
+        prefer_welcome_thread=True,
+    )
     embed_mode = _demo_embed_mode(request)
     embed_origin_token = _demo_embed_origin_token_for_request(request, access) if embed_mode else ""
+    preview_state = _attach_demo_certificate_url(preview_state, request, access)
     response = render(
         request,
         "standalone/student_preview.html",
@@ -2484,9 +3116,30 @@ def demo_practice(request: HttpRequest, token) -> HttpResponse:
             "demo_home_url": _demo_practice_url(access, embed=embed_mode, origin_token=embed_origin_token),
             "hide_flag_actions": True,
             "practice_preview_mode": "student-demo",
+            "calculator_enabled": _course_calculator_enabled(access.course),
+            "numeric_quiz_option_enabled": _preview_supports_manual_question_type(
+                preview_state,
+                QuestionBankItem.QuestionType.NUM,
+            ),
         },
     )
     return _apply_demo_response_headers(request, response, access.course, embed_mode=embed_mode)
+
+
+@xframe_options_exempt
+def demo_practice_certificate(request: HttpRequest, token) -> HttpResponse:
+    access = _demo_access_or_404(token)
+    blocked = _blocked_demo_embed_response_if_needed(request, access)
+    if blocked is not None:
+        return blocked
+    response = _pdf_download_response(
+        build_course_certificate_pdf(
+            learner_name="Jane Bloggs",
+            course_title=access.course.title,
+        ),
+        filename=_certificate_download_filename(access.course),
+    )
+    return _apply_demo_response_headers(request, response, access.course, embed_mode=_demo_embed_mode(request))
 
 
 @csrf_exempt
@@ -2498,6 +3151,7 @@ def demo_practice_action(request: HttpRequest, token, block_id: int, action: str
     return _demo_preview_payload(access, block, action, request)
 
 
+@ensure_csrf_cookie
 @xframe_options_exempt
 def demo_validation_practice(request: HttpRequest, token) -> HttpResponse:
     access = _demo_access_or_404(token)
@@ -2543,7 +3197,7 @@ def demo_validation_practice(request: HttpRequest, token) -> HttpResponse:
             ],
         )
     session_state["eyebrow"] = "Test Mode"
-    sidebar_preview_state = serialize_demo_preview_state(access)
+    sidebar_preview_state = _attach_demo_certificate_url(serialize_demo_preview_state(access), request, access)
     response = render(
         request,
         "standalone/student_validate.html",
@@ -2852,6 +3506,46 @@ def block_delete(request: HttpRequest, block_id: int) -> HttpResponse:
 
 
 @login_required
+def block_questions_delete(request: HttpRequest, block_id: int) -> HttpResponse:
+    if request.method != "POST" or not _is_teacher(request.user):
+        raise Http404
+    block = _teacher_block_or_404(request.user, block_id)
+    question_count = block.question_bank_items.count()
+    if question_count <= 0:
+        messages.info(request, f"No generated questions found for {block.title}.")
+        return redirect(_course_detail_anchor_url(block.course, f"block-content-{block.pk}"))
+
+    block.question_bank_items.all().delete()
+    messages.success(
+        request,
+        f"Deleted {question_count} question{'s' if question_count != 1 else ''} from {block.title}.",
+    )
+    return redirect(_course_detail_anchor_url(block.course, f"block-content-{block.pk}"))
+
+
+@login_required
+def block_questions_archive(request: HttpRequest, block_id: int) -> HttpResponse:
+    if request.method != "POST" or not _is_teacher(request.user):
+        raise Http404
+    block = _teacher_block_or_404(request.user, block_id)
+    question_count = block.question_bank_items.count()
+    if question_count <= 0:
+        messages.info(request, f"No generated questions found for {block.title}.")
+        return redirect(_course_detail_anchor_url(block.course, f"block-content-{block.pk}"))
+
+    archived_count = archive_block_questions(block)
+    if archived_count <= 0:
+        messages.info(request, f"All generated questions for {block.title} are already archived.")
+        return redirect(_course_detail_anchor_url(block.course, f"block-content-{block.pk}"))
+
+    messages.success(
+        request,
+        f"Archived {archived_count} question{'s' if archived_count != 1 else ''} from {block.title}.",
+    )
+    return redirect(_course_detail_anchor_url(block.course, f"block-content-{block.pk}"))
+
+
+@login_required
 def asset_upload(request: HttpRequest, block_id: int) -> HttpResponse:
     if not _is_teacher(request.user):
         raise Http404
@@ -3151,6 +3845,7 @@ def _preview_practice_validation_url(course_id: int, *, restart: bool = False) -
     return f"{url}?restart=1" if restart else url
 
 
+@ensure_csrf_cookie
 @login_required
 def validation_practice_session(request: HttpRequest, course_id: int) -> HttpResponse:
     if not _is_student(request.user):
@@ -3203,6 +3898,7 @@ def validation_practice_session(request: HttpRequest, course_id: int) -> HttpRes
     )
 
 
+@ensure_csrf_cookie
 @login_required
 def preview_validation_practice(request: HttpRequest, course_id: int) -> HttpResponse:
     if not _is_teacher(request.user):
@@ -3337,6 +4033,7 @@ def _render_teacher_preview_validate(
     )
 
 
+@ensure_csrf_cookie
 @login_required
 def preview_student_validate(request: HttpRequest, course_id: int) -> HttpResponse:
     if not _is_teacher(request.user):
@@ -3827,6 +4524,7 @@ def _render_student_validate(request: HttpRequest, enrollment: Enrollment, sessi
     )
 
 
+@ensure_csrf_cookie
 @login_required
 def student_validate(request: HttpRequest, course_id: int) -> HttpResponse:
     if not _is_student(request.user):
@@ -4257,6 +4955,7 @@ def _legacy_practice_quiz(request: HttpRequest, course_id: int) -> HttpResponse:
     )
 
 
+@ensure_csrf_cookie
 @login_required
 def practice_quiz(request: HttpRequest, course_id: int) -> HttpResponse:
     mode = request.GET.get("mode", PracticeAttempt.AttemptType.PRACTICE)
@@ -4281,6 +4980,10 @@ def practice_quiz(request: HttpRequest, course_id: int) -> HttpResponse:
             "course": enrollment.course,
             "preview_state": preview_state,
             "action_url_template": reverse("standalone:student_practice_action", args=[enrollment.course_id, 0, "ACTION"]),
+            "feedback_action_url_template": reverse(
+                "standalone:student_practice_feedback_action",
+                args=[enrollment.course_id, "ACTION"],
+            ),
             "is_student_practice": True,
             "mode": mode,
             "practice_validation_url": _practice_validation_url(enrollment.course_id, restart=True),
@@ -4291,7 +4994,79 @@ def practice_quiz(request: HttpRequest, course_id: int) -> HttpResponse:
             "validation_entry_url": reverse("standalone:student_validate", args=[enrollment.course_id]),
             "validation_sidebar_cta": _student_practice_validation_sidebar_cta(enrollment),
             "practice_preview_mode": "student-practice",
+            "calculator_enabled": _course_calculator_enabled(enrollment.course),
+            "numeric_quiz_option_enabled": _preview_supports_manual_question_type(
+                preview_state,
+                QuestionBankItem.QuestionType.NUM,
+            ),
         },
+    )
+
+
+@login_required
+def student_practice_certificate(request: HttpRequest, course_id: int) -> HttpResponse:
+    enrollment = _student_enrollment_or_404(request.user, course_id)
+    preview_state = serialize_student_practice_state(enrollment)
+    if not _certificate_eligible(preview_state):
+        return HttpResponse(
+            "Complete every counted course block to unlock the ForeverPhysics certificate.",
+            status=403,
+        )
+    learner_name = (
+        request.user.get_full_name().strip()
+        or request.user.email.strip()
+        or request.user.get_username().strip()
+    )
+    return _pdf_download_response(
+        build_course_certificate_pdf(
+            learner_name=learner_name,
+            course_title=enrollment.course.title,
+        ),
+        filename=_certificate_download_filename(enrollment.course),
+    )
+
+
+def _student_practice_feedback_payload(
+    enrollment: Enrollment,
+    action: str,
+    request: HttpRequest,
+) -> JsonResponse:
+    request_data = _parse_json_request_object(request)
+    if request_data is _JSON_REQUEST_INVALID:
+        return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
+    data = request_data if isinstance(request_data, dict) else {}
+
+    try:
+        if action == "feedback_start":
+            payload = start_feedback_flow()
+        elif action == "feedback_restart":
+            payload = start_feedback_flow(restart=True)
+        elif action == "feedback_answer":
+            payload = submit_feedback_answer(
+                enrollment.course,
+                prompt_key=str(data.get("prompt_key") or "").strip(),
+                likert_value=int(data.get("likert_value")) if data.get("likert_value") not in {None, ""} else None,
+                text_response=str(data.get("text_response") or ""),
+            )
+        elif action == "feedback_skip":
+            payload = submit_feedback_answer(
+                enrollment.course,
+                prompt_key=str(data.get("prompt_key") or "").strip(),
+                skipped=True,
+            )
+        else:
+            raise Http404
+    except ValueError as exc:
+        return JsonResponse({"ok": False, "error": str(exc)}, status=400)
+
+    return JsonResponse(
+        {
+            "ok": True,
+            "feedback": {
+                **payload,
+                "thread": serialize_feedback_thread(enrollment.course),
+            },
+        }
     )
 
 
@@ -4303,14 +5078,14 @@ def _student_practice_payload(
     *,
     collection: CourseBlockCollection | None = None,
 ) -> JsonResponse:
+    request_data = _parse_json_request_object(request)
     if action == "quiz":
+        if request_data is _JSON_REQUEST_INVALID:
+            request_data = _JSON_REQUEST_MISSING
         requested_question_type = None
         coding_only = False
-        if request.body and "application/json" in (request.content_type or ""):
-            try:
-                data = json.loads(request.body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
+        if request_data is not _JSON_REQUEST_MISSING:
+            data = request_data
             requested_question_type = str(data.get("question_type", "")).strip().lower() or None
             coding_only = bool(data.get("coding_only"))
         payload = request_student_practice_quiz(
@@ -4322,10 +5097,25 @@ def _student_practice_payload(
         )
         return JsonResponse({"ok": True, "preview": payload})
 
-    try:
-        data = json.loads(request.body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    if request_data is _JSON_REQUEST_INVALID:
         return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
+
+    if request_data is _JSON_REQUEST_MISSING:
+        return JsonResponse({"ok": False, "error": "Please send valid JSON."}, status=400)
+    data = request_data
+
+    if action == "navigation_event":
+        payload = record_student_practice_navigation_event(
+            enrollment,
+            block,
+            int(data.get("question_id") or 0),
+            thread_kind=str(data.get("thread_kind") or "").strip().lower(),
+            thread_id=data.get("thread_id"),
+            event_type=str(data.get("event_type") or "").strip(),
+            client_occurred_at=str(data.get("client_occurred_at") or "").strip(),
+            collection=collection,
+        )
+        return JsonResponse({"ok": True, "preview": payload})
 
     if action in {"project_open", "project_chat", "project_submit"}:
         project_id = int(data.get("project_id") or 0)
@@ -4404,11 +5194,8 @@ def student_practice_action(request: HttpRequest, course_id: int, block_id: int,
     enrollment = _student_enrollment_or_404(request.user, course_id)
     block = get_object_or_404(CourseBlock.objects.select_related("course"), pk=block_id, course=enrollment.course)
     collection = None
-    if request.body and "application/json" in (request.content_type or ""):
-        try:
-            data = json.loads(request.body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            data = {}
+    data = _parse_json_request_object(request)
+    if isinstance(data, dict):
         thread_kind = str(data.get("thread_kind", "")).strip().lower()
         thread_id = int(data.get("thread_id") or 0)
         if thread_kind == "collection" and thread_id > 0:
@@ -4417,6 +5204,14 @@ def student_practice_action(request: HttpRequest, course_id: int, block_id: int,
                 pk=thread_id,
             )
     return _student_practice_payload(enrollment, block, action, request, collection=collection)
+
+
+@login_required
+def student_practice_feedback_action(request: HttpRequest, course_id: int, action: str) -> JsonResponse:
+    if request.method != "POST" or not _is_student(request.user):
+        raise Http404
+    enrollment = _student_enrollment_or_404(request.user, course_id)
+    return _student_practice_feedback_payload(enrollment, action, request)
 
 
 class StandaloneLogoutView(LogoutView):

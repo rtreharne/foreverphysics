@@ -1,6 +1,6 @@
-# NINE POINT EIGHT ONE
+# ForeverPhysics
 
-NINE POINT EIGHT ONE is a Django-based product codebase with a standalone app at `/app/` for invite-based teacher and student workflows. The root URL `/` now serves the branded homepage and routes users into sign-in or dashboard flow.
+ForeverPhysics is a Django-based product codebase with a standalone app at `/app/` for invite-based teacher and student workflows. The root URL `/` now serves the branded homepage and routes users into sign-in or dashboard flow.
 
 ## Stack
 
@@ -58,12 +58,13 @@ OPENAI_API_KEY=your-openai-api-key
 OPENAI_MODEL=gpt-4.1
 OPENAI_QUESTION_MODEL=gpt-4.1
 OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=False
 CELERY_BROKER_URL=
 CELERY_RESULT_BACKEND=
 CELERY_TASK_ALWAYS_EAGER=False
 CONTACT_EMAIL=replace-me@example.com
 EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend
-DEFAULT_FROM_EMAIL=no-reply@bioboost.local
+DEFAULT_FROM_EMAIL=no-reply@foreverphysics.local
 STANDALONE_ENABLE_MAGIC_LINKS=True
 STANDALONE_ENABLE_SELF_ENROL=True
 STANDALONE_INVITE_EXPIRY_HOURS=72
@@ -71,7 +72,7 @@ STANDALONE_MAGIC_LINK_EXPIRY_HOURS=72
 LOCAL_BACKGROUND_JOB_PAUSE_SECONDS=1.0
 LOCAL_BACKGROUND_JOB_STRATEGY=thread
 COURSE_IMPORT_MAX_SELECTED_CHAPTERS=0
-FILE_UPLOAD_TEMP_DIR=/tmp/bioboost-uploads
+FILE_UPLOAD_TEMP_DIR=/tmp/foreverphysics-uploads
 FILE_UPLOAD_MAX_MEMORY_SIZE=262144
 PDF_IMPORT_MAX_FILE_SIZE_BYTES=209715200
 ```
@@ -112,7 +113,7 @@ Then open `http://127.0.0.1:8000/` or `http://127.0.0.1:8000/app/login/` to sign
 
 ## Notes
 
-- Standalone learning objectives and block/course summaries use the OpenAI API when `OPENAI_API_KEY` is set. Background block generation now fails loudly instead of silently downgrading to heuristic output unless `BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=true` is explicitly set.
+- Standalone learning objectives and block/course summaries use the OpenAI API when `OPENAI_API_KEY` is set. Generation failures are surfaced by default; set `BLOCK_CONTENT_HEURISTIC_FALLBACK_ENABLED=True` only when heuristic fallback is explicitly desired.
 - The standalone app uses a custom Django user model plus course, enrolment, content-ingestion, question-bank, practice, and validation tables under the `standalone` app.
 - Supported standalone upload types are `.html`, `.docx`, `.pdf`, `.txt`, `.R`, `.py`, `.ipynb`, `.Rmd`, `.md`, `.pptx`, and `.xlsx`.
 - Standalone validation v1 currently generates printable PDF packs with QR identifiers; live scan/OMR capture is still a later step.
@@ -163,19 +164,19 @@ If `DJANGO_ADMIN_USERNAME` and `DJANGO_ADMIN_PASSWORD` are set, each startup wil
 
 ### Custom domain
 
-The Render Blueprint uses `bioboost.example.com` as the example custom domain. Render automatically adds the corresponding `www.bioboost.example.com` host and redirects it to the root domain.
+The Render Blueprint uses `foreverphysics.example.com` as the example custom domain. Render automatically adds the corresponding `www.foreverphysics.example.com` host and redirects it to the root domain.
 
 Django is configured through `render.yaml` to accept:
 
 ```text
-bioboost.example.com
-www.bioboost.example.com
+foreverphysics.example.com
+www.foreverphysics.example.com
 *.onrender.com
 ```
 
 After deploying the Blueprint, finish setup in Render's Custom Domains section:
 
-1. Verify that `bioboost.example.com` is listed for the web service you deploy.
+1. Verify that `foreverphysics.example.com` is listed for the web service you deploy.
 2. Add the DNS records Render shows at your domain provider.
 3. Remove any conflicting `AAAA` records for the domain.
 4. Return to Render and click Verify.

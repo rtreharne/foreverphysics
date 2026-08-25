@@ -9,6 +9,7 @@ from django.utils.text import slugify
 from standalone.models import (
     BlockConfig,
     BlockProject,
+    BlockResource,
     ContentAsset,
     Course,
     CourseAllowedEmail,
@@ -290,6 +291,30 @@ class CourseConfigForm(forms.ModelForm):
         self.fields["demo_enabled"].help_text = (
             "Publishes a no-login student demo link for this course. Demo practice is shared across all visitors."
         )
+        self.fields["calculator_enabled"].label = "Enable calculator"
+        self.fields["calculator_enabled"].help_text = (
+            "Shows the calculator button in student practice, teacher preview, and public demo mode for this course."
+        )
+        self.fields["order_topics_by_most_recent"].label = "Order topic by most recent"
+        self.fields["order_topics_by_most_recent"].help_text = (
+            "If enabled, the chat topic list moves recently used topics to the top. Turn it off to keep topics fixed in course admin order."
+        )
+        self.fields["auto_generate_next_question_after_feedback"].label = "Automatically generate next question after feedback"
+        self.fields["auto_generate_next_question_after_feedback"].help_text = (
+            "If enabled, ForeverPhysics automatically queues the next question after feedback instead of waiting for the learner to press New Question."
+        )
+        self.fields["auto_next_question_wait_mean_seconds"].label = "Average wait before next question (seconds)"
+        self.fields["auto_next_question_wait_mean_seconds"].help_text = (
+            "Mean wait time before the next question appears. ForeverPhysics samples the actual delay from a normal distribution centred on this value. Use 0 for immediate advance."
+        )
+        self.fields["auto_next_question_wait_mean_seconds"].widget.attrs.update(
+            {
+                "min": "0",
+                "max": "300",
+                "step": "0.1",
+                "placeholder": "5.0",
+            }
+        )
         self.fields["demo_iframe_allowed_origins"].label = "Allowed iframe origins"
         self.fields["demo_iframe_allowed_origins"].help_text = (
             "Optional. Enter exact origins such as https://yourinstitution.instructure.com, separated by commas or new lines."
@@ -301,6 +326,16 @@ class CourseConfigForm(forms.ModelForm):
             }
         )
         _apply_question_setting_field_attributes(self.fields)
+        self.fields["welcome_help_text"].label = "Welcome and help message"
+        self.fields["welcome_help_text"].help_text = (
+            "Optional. This becomes the permanent first chat message shown to students. Markdown is supported. Leave blank to use the default ForeverPhysics guidance."
+        )
+        self.fields["welcome_help_text"].widget = forms.Textarea(
+            attrs={
+                "rows": 9,
+                "placeholder": "Add course-specific guidance for how students should use this ForeverPhysics chat.",
+            }
+        )
         self.fields["practice_weight"].help_text = "Weighting of practice relative to validation in the overall course score."
         self.fields["validation_weight"].help_text = (
             "Weighting of validation relative to practice in the overall course score."
@@ -340,6 +375,10 @@ class CourseConfigForm(forms.ModelForm):
 
     def clean_assistant_guidance(self):
         return sanitize_assistant_guidance(self.cleaned_data.get("assistant_guidance", ""))
+
+    def clean_welcome_help_text(self):
+        value = str(self.cleaned_data.get("welcome_help_text", "") or "")
+        return value.replace("\r\n", "\n").strip()
 
     def clean_demo_iframe_allowed_origins(self):
         return normalize_demo_iframe_origins(self.cleaned_data.get("demo_iframe_allowed_origins", ""))
@@ -735,6 +774,38 @@ class LearningObjectiveGuidanceInlineForm(forms.ModelForm):
 
     def clean_assistant_guidance(self):
         return sanitize_assistant_guidance(self.cleaned_data.get("assistant_guidance", ""))
+
+
+class BlockResourceForm(forms.ModelForm):
+    class Meta:
+        model = BlockResource
+        fields = ["citation", "hyperlink"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["citation"].widget.attrs.update(
+            {
+                "placeholder": "E.g. UNESCO (2024) AI in education guidance",
+            }
+        )
+        self.fields["hyperlink"].widget.attrs.update(
+            {
+                "placeholder": "https://example.com/resource",
+                "inputmode": "url",
+            }
+        )
+
+    def clean_citation(self):
+        citation = str(self.cleaned_data.get("citation") or "").strip()
+        if not citation:
+            raise forms.ValidationError("Please enter a citation.")
+        return citation
+
+    def clean_hyperlink(self):
+        hyperlink = str(self.cleaned_data.get("hyperlink") or "").strip()
+        if not hyperlink:
+            raise forms.ValidationError("Please enter a hyperlink.")
+        return hyperlink
 
 
 class ContentAssetForm(forms.Form):

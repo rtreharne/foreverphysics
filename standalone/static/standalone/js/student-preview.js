@@ -3,17 +3,24 @@ function getCsrfToken() {
   return match ? decodeURIComponent(match[1]) : "";
 }
 
+const PREVIEW_WELCOME_QUIZ_LABEL = "Start";
+const PREVIEW_NEXT_QUIZ_LABEL = "New Question";
+const PREVIEW_NEXT_TOPIC_LABEL = "Start next topic";
+const AUTO_NEXT_QUESTION_STDDEV_RATIO = 0.25;
+
 const previewRoot = document.querySelector("[data-student-preview]");
 const previewDataNode = document.getElementById("student-preview-data");
 
 if (previewRoot && previewDataNode) {
   const actionUrlTemplate = previewRoot.dataset.actionUrlTemplate || "";
+  const feedbackActionUrlTemplate = previewRoot.dataset.feedbackActionUrlTemplate || "";
   const blockSwitcher = previewRoot.querySelector(".preview-block-switcher");
   const transcript = previewRoot.querySelector(".preview-chat-transcript");
   const form = previewRoot.querySelector(".preview-chat-form");
   const input = previewRoot.querySelector("#preview-chat-input");
   const statusText = previewRoot.querySelector(".preview-chat-status");
   const quizControls = previewRoot.querySelector(".preview-quiz-controls");
+  const feedbackSkipButton = previewRoot.querySelector("[data-preview-feedback-skip]");
   const sidebarToggle = previewRoot.querySelector("[data-preview-sidebar-toggle]");
   const sidebarScrim = previewRoot.querySelector("[data-preview-sidebar-scrim]");
   const previewSidebar = previewRoot.querySelector(".preview-sidebar");
@@ -43,6 +50,7 @@ if (previewRoot && previewDataNode) {
   const headerMenuTrigger = previewRoot.querySelector("[data-preview-header-menu-trigger]");
   const headerMenuPanel = previewRoot.querySelector("[data-preview-header-menu-panel]");
   const descriptionResourceButton = previewRoot.querySelector('[data-preview-resource="description"]');
+  const resourcesResourceButton = previewRoot.querySelector('[data-preview-resource="resources"]');
   const objectivesResourceButton = previewRoot.querySelector('[data-preview-resource="objectives"]');
   const collectionObjectivesResourceButton = previewRoot.querySelector('[data-preview-resource="collection_objectives"]');
   const sidebarMenu = previewRoot.querySelector("[data-preview-sidebar-menu]");
@@ -83,6 +91,8 @@ if (previewRoot && previewDataNode) {
   const isTeacherPreview = previewRoot.dataset.previewMode === "student-preview";
   const isMessengerPreview = previewRoot.dataset.previewMode === "student-preview" || previewRoot.dataset.previewMode === "student-demo";
   const isDemoMode = previewRoot.dataset.demoMode === "true";
+  const isEmbedMode = document.body.classList.contains("app-body--embed");
+  const showStatsIntegrityPanel = isTeacherPreview;
   const demoEmbedOriginTokenUrl = String(previewRoot.dataset.demoEmbedOriginTokenUrl || "").trim();
   const hideFlagActions = previewRoot.dataset.hideFlagActions === "true";
   const practiceValidationUrl = String(previewRoot.dataset.practiceValidationUrl || "").trim();
@@ -96,6 +106,10 @@ if (previewRoot && previewDataNode) {
   let sidebarAutoCloseTimer = 0;
   let highlightedSidebarBlockId = "";
   let highlightedSidebarBlockUntil = 0;
+  let autoNextQuestionTimer = 0;
+  let autoNextQuestionThreadKey = "";
+  let autoNextQuestionFeedbackQuestionId = "";
+  let autoNextQuestionWaitingThreadKey = "";
   let waqDraftDebounceTimer = 0;
   let waqDraftRequestId = 0;
   let waqAlignmentLoadingRequestId = 0;
@@ -107,9 +121,11 @@ if (previewRoot && previewDataNode) {
   let flagSheetState = null;
   let guardrailSheetState = null;
   let messengerSearchQuery = "";
+  let practiceStartGuidanceComplete = loadPracticeStartGuidanceComplete();
   let messengerMobileChatOpen = !isMessengerPreview || !messengerMobileMedia.matches;
   let messengerHeaderHeightSyncFrame = 0;
   let transcriptScrollButtonSyncFrame = 0;
+  let pageAwayBlurTimer = 0;
   let conversationListMode = "all";
   const inlineMessagesByBlock = {};
   const loadingMessagesByBlock = {};
@@ -119,6 +135,9 @@ if (previewRoot && previewDataNode) {
   const activeProjectIdsByBlock = {};
   const projectAnswerDraftsById = {};
   const maqSelectionsByQuestionId = {};
+  const pageAwaySentKeys = new Set();
+  const pageAwayQueueStorageKey = "foreverphysics:page-away-events";
+  const waqDraftDebounceMs = 650;
   const sidebarSelectionPreviewMs = 2000;
   const previewDateFormatter = new Intl.DateTimeFormat("en-GB", {
     day: "numeric",
@@ -138,7 +157,10 @@ if (previewRoot && previewDataNode) {
     month: "2-digit",
     year: "numeric",
   });
+  const WELCOME_THREAD_ID = "__welcome__";
   const STATS_THREAD_ID = "__my_stats__";
+  const FEEDBACK_THREAD_ID = "feedback";
+  const FEEDBACK_THREAD_KIND = "feedback";
   const CALCULATOR_FUNCTION_TOKENS = new Set(["sin(", "cos(", "tan(", "asin(", "acos(", "atan(", "log(", "ln(", "sqrt(", "exp("]);
   const CALCULATOR_CONSTANT_TOKENS = new Set(["Ans", "pi", "h", "qe", "c"]);
   const CALCULATOR_OPERATOR_TOKENS = new Set(["+", "-", "*", "/", "^"]);
@@ -279,6 +301,139 @@ if (previewRoot && previewDataNode) {
     return courseId ? `quizanchor:${mode}:course:${courseId}:active-block` : "";
   }
 
+  function practiceStartGuidanceStorageKey() {
+    const courseId = String(previewState?.course?.id || previewRoot.dataset.courseId || "");
+    const mode = previewRoot.dataset.previewMode || "preview";
+    return courseId ? `quizanchor:${mode}:course:${courseId}:start-guidance-complete` : "";
+  }
+
+  function loadPracticeStartGuidanceComplete() {
+    const storageKey = practiceStartGuidanceStorageKey();
+    if (!storageKey) {
+      return false;
+    }
+    try {
+      return window.localStorage.getItem(storageKey) === "true";
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  function savePracticeStartGuidanceComplete(completed) {
+    practiceStartGuidanceComplete = !!completed;
+    const storageKey = practiceStartGuidanceStorageKey();
+    if (!storageKey) {
+      return;
+    }
+    try {
+      if (practiceStartGuidanceComplete) {
+        window.localStorage.setItem(storageKey, "true");
+      } else {
+        window.localStorage.removeItem(storageKey);
+      }
+    } catch (_error) {
+      return;
+    }
+  }
+
+  function feedbackThreadStorageKey() {
+    const courseId = String(previewState?.course?.id || previewRoot.dataset.courseId || "");
+    const mode = previewRoot.dataset.previewMode || "preview";
+    return courseId ? `quizanchor:${mode}:course:${courseId}:feedback-thread` : "";
+  }
+
+  function defaultFeedbackThread() {
+    return previewState?.course?.feedback_thread || null;
+  }
+
+  function feedbackPreviewText(status = "idle") {
+    return status === "complete"
+      ? "Thanks for your anonymous feedback"
+      : "Share anonymous feedback";
+  }
+
+  function normalizeFeedbackThreadState(thread, fallbackThread = defaultFeedbackThread()) {
+    const baseThread = fallbackThread || null;
+    if (!thread && !baseThread) {
+      return null;
+    }
+    const transcript = Array.isArray(thread?.transcript)
+      ? thread.transcript
+      : (Array.isArray(baseThread?.transcript) ? baseThread.transcript : []);
+    const status = String(thread?.status || baseThread?.status || "idle");
+    return {
+      ...(baseThread || {}),
+      ...(thread || {}),
+      id: FEEDBACK_THREAD_ID,
+      thread_kind: FEEDBACK_THREAD_KIND,
+      title: String(thread?.title || baseThread?.title || "Course Feedback"),
+      anonymous_note: String(thread?.anonymous_note || baseThread?.anonymous_note || "All feedback is anonymous."),
+      estimated_duration_label: String(
+        thread?.estimated_duration_label || baseThread?.estimated_duration_label || "About 1 minute"
+      ),
+      avatar_text: String(thread?.avatar_text || baseThread?.avatar_text || "FB"),
+      avatar_url: String(thread?.avatar_url || baseThread?.avatar_url || ""),
+      is_square: true,
+      status,
+      preview_text: feedbackPreviewText(status),
+      transcript: transcript.map((message) => ({ ...message })),
+    };
+  }
+
+  function loadStoredFeedbackThread() {
+    const storageKey = feedbackThreadStorageKey();
+    if (!storageKey) {
+      return null;
+    }
+    try {
+      const rawValue = window.sessionStorage.getItem(storageKey);
+      if (!rawValue) {
+        return null;
+      }
+      const parsed = JSON.parse(rawValue);
+      return normalizeFeedbackThreadState(parsed);
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function saveFeedbackThreadState(thread = feedbackConversation()) {
+    const normalized = normalizeFeedbackThreadState(thread);
+    const storageKey = feedbackThreadStorageKey();
+    if (!normalized || !storageKey) {
+      return;
+    }
+    try {
+      window.sessionStorage.setItem(storageKey, JSON.stringify(normalized));
+    } catch (_error) {
+      return;
+    }
+  }
+
+  function clearFeedbackThreadState() {
+    const storageKey = feedbackThreadStorageKey();
+    if (!storageKey) {
+      return;
+    }
+    try {
+      window.sessionStorage.removeItem(storageKey);
+    } catch (_error) {
+      return;
+    }
+  }
+
+  function applyStoredFeedbackThread(state = previewState) {
+    if (!state?.course?.feedback_thread) {
+      return;
+    }
+    const storedThread = loadStoredFeedbackThread();
+    state.course.feedback_thread = normalizeFeedbackThreadState(storedThread || state.course.feedback_thread);
+  }
+
+
+
+
+
   function collectionThreadKey(collectionId) {
     return collectionId ? `collection:${collectionId}` : "";
   }
@@ -286,6 +441,12 @@ if (previewRoot && previewDataNode) {
   function previewThreadKey(state = previewState) {
     const kind = String(state?.active_thread_kind || "");
     const id = String(state?.active_thread_id || "");
+    if (kind === "welcome") {
+      return WELCOME_THREAD_ID;
+    }
+    if (kind === FEEDBACK_THREAD_KIND) {
+      return FEEDBACK_THREAD_ID;
+    }
     if (kind === "collection" && id) {
       return collectionThreadKey(id);
     }
@@ -321,6 +482,14 @@ if (previewRoot && previewDataNode) {
       if (!storedBlockId) {
         return;
       }
+      if (storedBlockId === WELCOME_THREAD_ID && previewState?.course?.help_thread) {
+        activeBlockId = WELCOME_THREAD_ID;
+        return;
+      }
+      if (storedBlockId === FEEDBACK_THREAD_ID && feedbackConversation()) {
+        activeBlockId = FEEDBACK_THREAD_ID;
+        return;
+      }
       if (isMessengerPreview && storedBlockId === STATS_THREAD_ID) {
         activeBlockId = STATS_THREAD_ID;
         return;
@@ -345,6 +514,7 @@ if (previewRoot && previewDataNode) {
       return;
     }
   }
+  applyStoredFeedbackThread(previewState);
   activeBlockId = previewThreadKey(previewState);
 
   function showLaunchLoader() {
@@ -531,6 +701,14 @@ if (previewRoot && previewDataNode) {
     return String(activeBlockId || "") === STATS_THREAD_ID;
   }
 
+  function isWelcomeView() {
+    return String(activeBlockId || "") === WELCOME_THREAD_ID;
+  }
+
+  function isFeedbackView() {
+    return String(activeBlockId || "") === FEEDBACK_THREAD_ID;
+  }
+
   function isCollectionView() {
     return /^collection:\d+$/.test(String(activeBlockId || ""));
   }
@@ -544,6 +722,12 @@ if (previewRoot && previewDataNode) {
     if (isStatsView()) {
       return STATS_THREAD_ID;
     }
+    if (isWelcomeView()) {
+      return WELCOME_THREAD_ID;
+    }
+    if (isFeedbackView()) {
+      return FEEDBACK_THREAD_ID;
+    }
     if (isCollectionView()) {
       return collectionThreadKey(currentCollectionId());
     }
@@ -551,8 +735,16 @@ if (previewRoot && previewDataNode) {
     return block ? String(block.id) : "";
   }
 
+  function welcomeConversation() {
+    return previewState?.course?.help_thread || null;
+  }
+
+  function feedbackConversation() {
+    return previewState?.course?.feedback_thread || null;
+  }
+
   function currentBlock() {
-    if (isStatsView() || isCollectionView()) {
+    if (isStatsView() || isWelcomeView() || isFeedbackView() || isCollectionView()) {
       return null;
     }
     return (previewState.blocks || []).find((block) => String(block.id) === String(activeBlockId)) || previewState.blocks?.[0] || null;
@@ -579,11 +771,17 @@ if (previewRoot && previewDataNode) {
     if (isStatsView()) {
       return null;
     }
+    if (isWelcomeView()) {
+      return welcomeConversation();
+    }
+    if (isFeedbackView()) {
+      return feedbackConversation();
+    }
     return currentCollection() || currentBlock();
   }
 
   function currentActionBlock() {
-    if (isStatsView()) {
+    if (isStatsView() || isWelcomeView() || isFeedbackView()) {
       return null;
     }
     const collection = currentCollection();
@@ -596,6 +794,20 @@ if (previewRoot && previewDataNode) {
 
   function findBlock(blockId) {
     return (previewState.blocks || []).find((block) => String(block.id) === String(blockId)) || null;
+  }
+
+  function availableConversationBlocks() {
+    const blocks = Array.isArray(previewState.blocks) ? previewState.blocks : [];
+    return blocks.filter((block) => block?.is_available !== false);
+  }
+
+  function firstAvailableConversationBlock() {
+    const blocks = availableConversationBlocks();
+    return blocks[0] || previewState.blocks?.[0] || null;
+  }
+
+  function shouldShowStartHereOnboarding() {
+    return !practiceStartGuidanceComplete && !!firstAvailableConversationBlock();
   }
 
   function currentProject(block = currentBlock()) {
@@ -881,14 +1093,24 @@ if (previewRoot && previewDataNode) {
     return question?.question_type === "waq" ? question : null;
   }
 
+  function activeFeedbackPrompt(conversation = feedbackConversation()) {
+    if (!isFeedbackView() || !conversation || conversation.status !== "in_progress" || !Array.isArray(conversation.transcript)) {
+      return null;
+    }
+    return [...conversation.transcript].reverse().find((message) => message.kind === "feedback_prompt") || null;
+  }
+
   function syncQuizMenuItems() {
     if (!quizMenuPanel) {
       return;
     }
     const conversation = currentConversationEntry();
+    const welcomeBlock = isWelcomeView() ? firstAvailableConversationBlock() : null;
     const availableManualQuestionTypes = Array.isArray(conversation?.available_manual_question_types)
       ? conversation.available_manual_question_types
-      : ["mcq", "maq", "waq"];
+      : (Array.isArray(welcomeBlock?.available_manual_question_types)
+        ? welcomeBlock.available_manual_question_types
+        : ["mcq", "maq", "waq"]);
     quizMenuPanel.querySelectorAll("[data-quiz-type]").forEach((button) => {
       const questionType = button.dataset.quizType || "";
       const isVisible = availableManualQuestionTypes.includes(questionType);
@@ -919,6 +1141,24 @@ if (previewRoot && previewDataNode) {
       }
     });
     return updatedQuestion;
+  }
+
+  function updateFeedbackThreadDraft(promptKey, draftValue) {
+    const feedbackThread = feedbackConversation();
+    if (!feedbackThread || !Array.isArray(feedbackThread.transcript)) {
+      return null;
+    }
+    let updatedPrompt = null;
+    feedbackThread.transcript.forEach((message) => {
+      if (message.kind === "feedback_prompt" && String(message.prompt_key || "") === String(promptKey || "")) {
+        message.draft_answer = draftValue;
+        updatedPrompt = message;
+      }
+    });
+    if (updatedPrompt) {
+      saveFeedbackThreadState(feedbackThread);
+    }
+    return updatedPrompt;
   }
 
   function threadInlineMessages(threadId) {
@@ -1013,7 +1253,7 @@ if (previewRoot && previewDataNode) {
       return;
     }
     const threadId = currentConversationKey();
-    calculatorTrigger.hidden = !threadId || currentConversationEndsWithCalculator();
+    calculatorTrigger.hidden = !threadId || isFeedbackView() || currentConversationEndsWithCalculator();
   }
 
   function calculatorTokenType(token) {
@@ -1777,6 +2017,14 @@ if (previewRoot && previewDataNode) {
     delete loadingMessagesByBlock[key];
   }
 
+  function transcriptShowsLoading(threadId) {
+    const key = String(threadId || "");
+    return Boolean(key) && (
+      loadingMessagesByBlock[key]
+      || autoNextQuestionWaitingThreadKey === key
+    );
+  }
+
   function setOptimisticUserMessage(blockId, text = "") {
     const key = String(blockId);
     if (!text) {
@@ -1863,6 +2111,37 @@ if (previewRoot && previewDataNode) {
   function setStatus(message) {
     if (statusText) {
       statusText.textContent = message || "";
+    }
+  }
+
+  function isJsonParseStyleError(error) {
+    const message = String(error?.message || "");
+    return Boolean(
+      error && (
+        error.name === "SyntaxError"
+        || /JSON\.parse/i.test(message)
+        || /unexpected character/i.test(message)
+        || /unexpected token/i.test(message)
+        || /unexpected end of json input/i.test(message)
+      )
+    );
+  }
+
+  function friendlyStatusMessage(error, fallbackMessage = "Oops, something went wrong. Please try to submit again.") {
+    if (isJsonParseStyleError(error)) {
+      return fallbackMessage;
+    }
+    return error?.message || fallbackMessage;
+  }
+
+  function syncEmbedViewportHeight() {
+    if (!isEmbedMode) {
+      return;
+    }
+    const viewportHeight = Math.round(window.visualViewport?.height || window.innerHeight || 0);
+    const trimmedViewportHeight = Math.max(0, viewportHeight - 4);
+    if (trimmedViewportHeight > 0) {
+      document.documentElement.style.setProperty("--preview-embed-height", `${trimmedViewportHeight}px`);
     }
   }
 
@@ -1962,6 +2241,7 @@ if (previewRoot && previewDataNode) {
     setSidebarOpen(!sidebarOpen);
   }
 
+
   function closeQuizMenu() {
     if (!quizMenu || !quizMenuTrigger || !quizMenuPanel) {
       return;
@@ -2016,6 +2296,9 @@ if (previewRoot && previewDataNode) {
     const isBlockMode = mode === "block";
     if (descriptionResourceButton) {
       descriptionResourceButton.hidden = !isBlockMode;
+    }
+    if (resourcesResourceButton) {
+      resourcesResourceButton.hidden = !isBlockMode;
     }
     if (objectivesResourceButton) {
       objectivesResourceButton.hidden = !isBlockMode;
@@ -2119,7 +2402,7 @@ if (previewRoot && previewDataNode) {
     if (!input) {
       return;
     }
-    if (input.dataset.mode === "waq") {
+    if (input.dataset.mode === "waq" || input.dataset.mode === "feedback-waq") {
       input.style.overflowY = "auto";
       input.style.height = "72px";
       return;
@@ -2218,6 +2501,24 @@ if (previewRoot && previewDataNode) {
     if (!input) {
       return;
     }
+    if (isFeedbackView()) {
+      const prompt = activeFeedbackPrompt();
+      if (prompt?.prompt_type === "waq") {
+        const nextValue = prompt.draft_answer || "";
+        if (input.value !== nextValue) {
+          input.value = nextValue;
+        }
+        input.dataset.mode = "feedback-waq";
+        resizeComposerInput();
+        return;
+      }
+      if (input.dataset.mode === "feedback-waq") {
+        input.value = "";
+      }
+      input.dataset.mode = "feedback";
+      resizeComposerInput();
+      return;
+    }
     if (isStatsView()) {
       input.value = "";
       input.dataset.mode = "chat";
@@ -2225,7 +2526,7 @@ if (previewRoot && previewDataNode) {
       return;
     }
     if (currentProject()) {
-      if (input.dataset.mode === "waq") {
+      if (input.dataset.mode === "waq" || input.dataset.mode === "feedback-waq") {
         input.value = "";
       }
       input.dataset.mode = "project-chat";
@@ -2243,7 +2544,7 @@ if (previewRoot && previewDataNode) {
       return;
     }
 
-    if (input.dataset.mode === "waq") {
+    if (input.dataset.mode === "waq" || input.dataset.mode === "feedback-waq") {
       input.value = "";
     }
     input.dataset.mode = "chat";
@@ -2254,15 +2555,64 @@ if (previewRoot && previewDataNode) {
     if (!submitButton || !input) {
       return;
     }
+    if (isFeedbackView()) {
+      const feedbackThread = feedbackConversation();
+      const feedbackPrompt = activeFeedbackPrompt(feedbackThread);
+      const isFeedbackWaq = feedbackPrompt?.prompt_type === "waq";
+      const isFeedbackComplete = feedbackThread?.status === "complete";
+      const isFeedbackIdle = !feedbackPrompt && !isFeedbackComplete;
+      const hasText = !!input.value.trim();
+
+      previewRoot.classList.remove("is-project-mode");
+      previewRoot.classList.toggle("is-feedback-mode", true);
+      previewRoot.classList.toggle("is-feedback-waq-mode", isFeedbackWaq);
+      previewRoot.classList.remove("is-waq-mode");
+      form?.classList.remove("is-waq-mode", "is-read-only");
+      form?.classList.toggle("is-feedback-waq-mode", isFeedbackWaq);
+      quizControls?.classList.toggle("is-answer-mode", isFeedbackWaq);
+      quizControls?.classList.toggle("is-submit-mode", true);
+      quizControls?.classList.remove("is-start-here");
+      input.disabled = requestInFlight || !isFeedbackWaq;
+      input.placeholder = isFeedbackWaq ? "Share your thoughts..." : "Feedback";
+      if (isFeedbackWaq) {
+        setComposerSubmitButton(submitButton, { label: "Send" });
+      } else if (isFeedbackComplete) {
+        setComposerSubmitButton(submitButton, { label: "Restart feedback" });
+      } else if (isFeedbackIdle) {
+        setComposerSubmitButton(submitButton, { label: "Start feedback" });
+      } else {
+        setComposerSubmitButton(submitButton, { label: "Choose a rating" });
+      }
+      submitButton.classList.remove("preview-start-here-button");
+      submitButton.disabled = requestInFlight || (isFeedbackWaq ? !hasText : !isFeedbackIdle && !isFeedbackComplete);
+      if (quizMenu) {
+        quizMenu.hidden = true;
+        quizMenu.setAttribute("aria-hidden", "true");
+      }
+      if (quizMenuTrigger) {
+        quizMenuTrigger.disabled = true;
+      }
+      closeQuizMenu();
+      if (feedbackSkipButton) {
+        feedbackSkipButton.hidden = !isFeedbackWaq;
+        feedbackSkipButton.disabled = requestInFlight;
+      }
+      renderWaqAlignment(null);
+      return;
+    }
     if (isStatsView()) {
+      previewRoot.classList.remove("is-feedback-mode", "is-feedback-waq-mode");
+      form?.classList.remove("is-feedback-waq-mode");
       previewRoot.classList.remove("is-waq-mode", "is-project-mode");
       form?.classList.remove("is-waq-mode");
       form?.classList.add("is-read-only");
       quizControls?.classList.remove("is-answer-mode", "is-submit-mode");
       input.placeholder = "Ask";
-      setComposerSubmitButton(submitButton, { label: "Quiz" });
+      setComposerSubmitButton(submitButton, { label: conversationQuizCtaLabel(firstAvailableConversationBlock()) });
       input.disabled = true;
       submitButton.disabled = true;
+      submitButton.classList.remove("preview-start-here-button");
+      quizControls?.classList.remove("is-start-here");
       if (quizMenu) {
         quizMenu.hidden = false;
         quizMenu.removeAttribute("hidden");
@@ -2272,6 +2622,39 @@ if (previewRoot && previewDataNode) {
         quizMenuTrigger.disabled = true;
       }
       closeQuizMenu();
+      if (feedbackSkipButton) {
+        feedbackSkipButton.hidden = true;
+      }
+      renderWaqAlignment(null);
+      return;
+    }
+    if (isWelcomeView()) {
+      previewRoot.classList.remove("is-feedback-mode", "is-feedback-waq-mode");
+      form?.classList.remove("is-feedback-waq-mode");
+      previewRoot.classList.remove("is-waq-mode", "is-project-mode");
+      form?.classList.remove("is-waq-mode", "is-read-only");
+      quizControls?.classList.remove("is-answer-mode", "is-submit-mode");
+      input.value = "";
+      resizeComposerInput();
+      input.placeholder = "Press Start to begin, or choose a topic first.";
+      setComposerSubmitButton(submitButton, { label: PREVIEW_WELCOME_QUIZ_LABEL });
+      input.disabled = true;
+      submitButton.disabled = requestInFlight || !firstAvailableConversationBlock();
+      submitButton.classList.toggle("preview-start-here-button", shouldShowStartHereOnboarding());
+      quizControls?.classList.toggle("is-start-here", shouldShowStartHereOnboarding());
+      if (quizMenu) {
+        quizMenu.hidden = false;
+        quizMenu.removeAttribute("hidden");
+        quizMenu.setAttribute("aria-hidden", "false");
+      }
+      if (quizMenuTrigger) {
+        quizMenuTrigger.disabled = requestInFlight || !firstAvailableConversationBlock();
+      }
+      closeQuizMenu();
+      if (feedbackSkipButton) {
+        feedbackSkipButton.hidden = true;
+      }
+      syncQuizMenuItems();
       renderWaqAlignment(null);
       return;
     }
@@ -2281,32 +2664,40 @@ if (previewRoot && previewDataNode) {
     const isWaqMode = !!activeWaq;
     const isProjectMode = !!activeProject;
     const shouldCollapseQuizMenu = hasText || isWaqMode || isProjectMode;
+    const shouldStartNextTopic = !shouldCollapseQuizMenu && !isProjectMode && shouldOfferNextTopicCta();
 
     previewRoot.classList.toggle("is-waq-mode", isWaqMode);
     previewRoot.classList.toggle("is-project-mode", isProjectMode);
+    previewRoot.classList.remove("is-feedback-mode", "is-feedback-waq-mode");
     form?.classList.toggle("is-waq-mode", isWaqMode);
+    form?.classList.remove("is-feedback-waq-mode");
     form?.classList.remove("is-read-only");
     input.disabled = requestInFlight;
     quizControls?.classList.toggle("is-answer-mode", isWaqMode);
     quizControls?.classList.toggle("is-submit-mode", shouldCollapseQuizMenu);
+    quizControls?.classList.remove("is-start-here");
     input.placeholder = isWaqMode
       ? "Write your answer..."
       : (isProjectMode ? "Ask for a hint or nudge..." : "Ask");
     setComposerSubmitButton(submitButton, {
-      label: isWaqMode ? "Submit answer" : (hasText ? "Send" : (isProjectMode ? "Hint" : "Quiz")),
+      label: isWaqMode ? "Submit answer" : (hasText ? "Send" : (isProjectMode ? "Hint" : conversationQuizCtaLabel())),
       iconOnly: isWaqMode,
     });
+    submitButton.classList.remove("preview-start-here-button");
     submitButton.disabled = requestInFlight || (isWaqMode && !hasText);
     if (quizMenu) {
       quizMenu.hidden = false;
       quizMenu.removeAttribute("hidden");
-      quizMenu.setAttribute("aria-hidden", shouldCollapseQuizMenu ? "true" : "false");
+      quizMenu.setAttribute("aria-hidden", shouldCollapseQuizMenu || shouldStartNextTopic ? "true" : "false");
     }
-    if (shouldCollapseQuizMenu) {
+    if (shouldCollapseQuizMenu || shouldStartNextTopic) {
       closeQuizMenu();
     }
     if (quizMenuTrigger) {
-      quizMenuTrigger.disabled = requestInFlight || shouldCollapseQuizMenu;
+      quizMenuTrigger.disabled = requestInFlight || shouldCollapseQuizMenu || shouldStartNextTopic;
+    }
+    if (feedbackSkipButton) {
+      feedbackSkipButton.hidden = true;
     }
     syncQuizMenuItems();
     renderWaqAlignment(activeWaq);
@@ -2338,12 +2729,18 @@ if (previewRoot && previewDataNode) {
     previewRoot.querySelectorAll(".preview-further-study-button, .preview-further-study-question").forEach((button) => {
       button.disabled = disabled;
     });
+    previewRoot.querySelectorAll(".preview-feedback-restart-button").forEach((button) => {
+      button.disabled = disabled;
+    });
     resourceButtons.forEach((button) => {
       button.disabled = disabled;
     });
     previewRoot.querySelectorAll("[data-preview-metric-button='true']").forEach((button) => {
       button.disabled = disabled;
     });
+    if (feedbackSkipButton) {
+      feedbackSkipButton.disabled = disabled;
+    }
     if (disabled) {
       closeQuizMenu();
       closeObjectiveMenus();
@@ -2557,6 +2954,154 @@ if (previewRoot && previewDataNode) {
     return null;
   }
 
+  function conversationHasStarted(conversation = currentConversationEntry()) {
+    const messages = combinedTranscript(conversation);
+    return messages.some((message) => message?.kind === "question");
+  }
+
+  function nextIncompleteConversationBlock(block = currentBlock()) {
+    const currentBlockId = String(block?.id || "");
+    if (!currentBlockId) {
+      return null;
+    }
+    const blocks = availableConversationBlocks();
+    const currentIndex = blocks.findIndex((candidate) => String(candidate?.id || "") === currentBlockId);
+    if (currentIndex < 0) {
+      return null;
+    }
+    for (let index = currentIndex + 1; index < blocks.length; index += 1) {
+      if (!isCoverageComplete(blocks[index]?.metrics)) {
+        return blocks[index];
+      }
+    }
+    return null;
+  }
+
+  function shouldOfferNextTopicCta(block = currentBlock()) {
+    if (!block || Array.isArray(block?.block_ids)) {
+      return false;
+    }
+    const resolvedBlock = findBlock(block.id);
+    return Boolean(resolvedBlock && isCoverageComplete(resolvedBlock.metrics) && nextIncompleteConversationBlock(resolvedBlock));
+  }
+
+  function conversationQuizCtaLabel(conversation = currentConversationEntry()) {
+    if (shouldOfferNextTopicCta(conversation)) {
+      return PREVIEW_NEXT_TOPIC_LABEL;
+    }
+    return conversationHasStarted(conversation) ? PREVIEW_NEXT_QUIZ_LABEL : PREVIEW_WELCOME_QUIZ_LABEL;
+  }
+
+  function autoQuestionAdvanceConfig() {
+    return previewState?.course?.auto_question_advance || {};
+  }
+
+  function autoQuestionAdvanceEnabled() {
+    return Boolean(autoQuestionAdvanceConfig().enabled);
+  }
+
+  function autoQuestionAdvanceMeanWaitSeconds() {
+    const rawValue = Number(autoQuestionAdvanceConfig().mean_wait_seconds || 0);
+    return Number.isFinite(rawValue) ? Math.max(0, rawValue) : 0;
+  }
+
+  function latestFeedbackMessage(conversation = currentConversationEntry()) {
+    const messages = combinedTranscript(conversation);
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.kind === "feedback") {
+        return messages[index];
+      }
+    }
+    return null;
+  }
+
+  function clearAutoNextQuestionTimer({ render = true, keepWaitingIndicator = false } = {}) {
+    const waitingThreadKey = autoNextQuestionWaitingThreadKey;
+    if (autoNextQuestionTimer) {
+      window.clearTimeout(autoNextQuestionTimer);
+    }
+    autoNextQuestionTimer = 0;
+    autoNextQuestionThreadKey = "";
+    autoNextQuestionFeedbackQuestionId = "";
+    if (!keepWaitingIndicator) {
+      autoNextQuestionWaitingThreadKey = "";
+    }
+    if (
+      render
+      && !keepWaitingIndicator
+      && waitingThreadKey
+      && waitingThreadKey === String(currentConversationKey() || "")
+      && !loadingMessagesByBlock[waitingThreadKey]
+    ) {
+      renderTranscript("preserve");
+    }
+  }
+
+  function sampleAutoNextQuestionDelayMs(meanSeconds = autoQuestionAdvanceMeanWaitSeconds()) {
+    const mean = Number.isFinite(meanSeconds) ? Math.max(0, meanSeconds) : 0;
+    if (!mean) {
+      return 0;
+    }
+    const stdDev = mean * AUTO_NEXT_QUESTION_STDDEV_RATIO;
+    if (!stdDev) {
+      return Math.round(mean * 1000);
+    }
+    let unitOne = Math.random();
+    const unitTwo = Math.random();
+    while (unitOne <= Number.EPSILON) {
+      unitOne = Math.random();
+    }
+    const gaussian = Math.sqrt(-2 * Math.log(unitOne)) * Math.cos(2 * Math.PI * unitTwo);
+    return Math.max(0, Math.round((mean + (gaussian * stdDev)) * 1000));
+  }
+
+  function scheduleAutoNextQuestion({ questionId = "", threadKey = currentConversationKey() } = {}) {
+    clearAutoNextQuestionTimer();
+    if (!autoQuestionAdvanceEnabled()) {
+      return;
+    }
+    if (isWelcomeView() || isFeedbackView() || isStatsView()) {
+      return;
+    }
+    const conversation = currentConversationEntry();
+    if (!conversation || pendingQuestion(conversation) || input?.value.trim()) {
+      return;
+    }
+    autoNextQuestionThreadKey = String(threadKey || currentConversationKey() || "");
+    autoNextQuestionFeedbackQuestionId = String(questionId || "");
+    autoNextQuestionWaitingThreadKey = autoNextQuestionThreadKey;
+    if (autoNextQuestionWaitingThreadKey === String(currentConversationKey() || "")) {
+      renderTranscript("bottom");
+    }
+    const delayMs = sampleAutoNextQuestionDelayMs();
+    autoNextQuestionTimer = window.setTimeout(async () => {
+      autoNextQuestionTimer = 0;
+      if (requestInFlight) {
+        clearAutoNextQuestionTimer();
+        return;
+      }
+      if (String(currentConversationKey() || "") !== autoNextQuestionThreadKey) {
+        clearAutoNextQuestionTimer();
+        return;
+      }
+      const activeConversation = currentConversationEntry();
+      if (!activeConversation || pendingQuestion(activeConversation) || input?.value.trim()) {
+        clearAutoNextQuestionTimer();
+        return;
+      }
+      const feedbackMessage = latestFeedbackMessage(activeConversation);
+      if (
+        autoNextQuestionFeedbackQuestionId
+        && String(feedbackMessage?.question_id || "") !== autoNextQuestionFeedbackQuestionId
+      ) {
+        clearAutoNextQuestionTimer();
+        return;
+      }
+      clearAutoNextQuestionTimer({ render: false, keepWaitingIndicator: true });
+      await requestCurrentConversationQuiz(null, { reuseExistingLoading: true });
+    }, delayMs);
+  }
+
   function latestConversationTimestamp(conversation) {
     const messages = combinedTranscript(conversation);
     for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -2632,7 +3177,7 @@ if (previewRoot && previewDataNode) {
       createdAt,
       lastMessage,
       lastMessageAt: lastAccessTimestamp,
-      previewText: truncateConversationPreview(messagePreviewText(lastMessage) || "Tap Quiz to start this conversation."),
+      previewText: truncateConversationPreview(messagePreviewText(lastMessage) || "Press Start to begin this topic."),
       previewTimestamp: formatConversationTimestamp(lastTimestamp ? lastTimestamp.toISOString() : (lastMessage?.created_at || "")),
       avatarUrl: String(block?.avatar_url || "").trim(),
       avatarText: conversationAvatarText(block?.title, "B"),
@@ -2665,7 +3210,7 @@ if (previewRoot && previewDataNode) {
       createdAt,
       lastMessage,
       lastMessageAt: lastAccessTimestamp,
-      previewText: truncateConversationPreview(messagePreviewText(lastMessage) || "Tap Quiz to start this conversation."),
+      previewText: truncateConversationPreview(messagePreviewText(lastMessage) || "Press Start to begin this topic group."),
       previewTimestamp: formatConversationTimestamp(lastTimestamp ? lastTimestamp.toISOString() : (lastMessage?.created_at || "")),
       avatarUrl: "",
       avatarText: conversationAvatarText(collection?.title, "C"),
@@ -2703,8 +3248,59 @@ if (previewRoot && previewDataNode) {
     };
   }
 
+  function welcomeConversationRowData() {
+    const conversation = welcomeConversation();
+    if (!conversation) {
+      return null;
+    }
+    const lastMessage = latestConversationMessage(conversation);
+    const createdAt = parseMessageDate(conversation?.created_at || "");
+    return {
+      id: WELCOME_THREAD_ID,
+      threadKind: "welcome",
+      createdAt,
+      lastMessage,
+      lastMessageAt: null,
+      previewText: truncateConversationPreview(messagePreviewText(lastMessage) || "Course guide and help."),
+      previewTimestamp: "",
+      avatarUrl: "",
+      avatarText: "?",
+      title: String(conversation?.title || "Welcome and Help"),
+      isSquare: true,
+    };
+  }
+
+  function feedbackConversationRowData() {
+    const conversation = feedbackConversation();
+    if (!conversation) {
+      return null;
+    }
+    const lastMessage = latestConversationMessage(conversation);
+    const createdAt = parseMessageDate(conversation?.created_at || "");
+    return {
+      id: FEEDBACK_THREAD_ID,
+      threadKind: FEEDBACK_THREAD_KIND,
+      createdAt,
+      lastMessage,
+      lastMessageAt: null,
+      previewText: truncateConversationPreview(
+        String(conversation.preview_text || messagePreviewText(lastMessage) || feedbackPreviewText(conversation.status)).trim()
+      ),
+      previewTimestamp: "",
+      avatarUrl: String(conversation.avatar_url || "").trim(),
+      avatarText: String(conversation.avatar_text || "FB"),
+      title: String(conversation.title || "Course Feedback"),
+      isSquare: true,
+      isAccent: true,
+    };
+  }
+
   function collectionCount() {
     return Array.isArray(previewState.collections) ? previewState.collections.length : 0;
+  }
+
+  function orderTopicsByMostRecent() {
+    return previewState?.course?.order_topics_by_most_recent !== false;
   }
 
   function normalizeConversationListMode(mode) {
@@ -2744,6 +3340,7 @@ if (previewRoot && previewDataNode) {
     avatarText = "",
     imageClass = "",
     isSquare = false,
+    isAccent = false,
   } = {}) {
     if (!container) {
       return;
@@ -2751,6 +3348,7 @@ if (previewRoot && previewDataNode) {
     const hasImage = Boolean(String(avatarUrl || "").trim());
     container.classList.toggle("is-image", hasImage);
     container.classList.toggle("is-square", Boolean(isSquare));
+    container.classList.toggle("is-accent", Boolean(isAccent));
     container.replaceChildren();
     container.textContent = "";
     if (hasImage) {
@@ -2768,43 +3366,68 @@ if (previewRoot && previewDataNode) {
 
   function sortedConversationBlocks() {
     const activeMode = currentConversationListMode();
+    const welcomeEntry = welcomeConversationRowData();
+    const feedbackEntry = feedbackConversationRowData();
     if (activeMode === "collections") {
       return (previewState.collections || []).map((collection) => collectionConversationRowData(collection));
     }
     if (activeMode === "blocks") {
-      return (previewState.blocks || []).map((block) => blockConversationRowData(block));
+      return [
+        ...(welcomeEntry ? [welcomeEntry] : []),
+        ...(previewState.blocks || []).map((block) => blockConversationRowData(block)),
+        ...(feedbackEntry ? [feedbackEntry] : []),
+      ];
     }
-    return [
+    const entries = [
       ...(previewState.blocks || []).map((block) => blockConversationRowData(block)),
       ...(previewState.collections || []).map((collection) => collectionConversationRowData(collection)),
-    ].sort((left, right) => {
-      const rightTime = right.lastMessageAt ? right.lastMessageAt.getTime() : 0;
-      const leftTime = left.lastMessageAt ? left.lastMessageAt.getTime() : 0;
-      if (rightTime !== leftTime) {
-        return rightTime - leftTime;
-      }
-      const leftCreatedAt = left.createdAt ? left.createdAt.getTime() : Number.POSITIVE_INFINITY;
-      const rightCreatedAt = right.createdAt ? right.createdAt.getTime() : Number.POSITIVE_INFINITY;
-      if (leftCreatedAt !== rightCreatedAt) {
-        return leftCreatedAt - rightCreatedAt;
-      }
-      return 0;
-    });
+    ];
+    if (orderTopicsByMostRecent()) {
+      entries.sort((left, right) => {
+        const rightTime = right.lastMessageAt ? right.lastMessageAt.getTime() : 0;
+        const leftTime = left.lastMessageAt ? left.lastMessageAt.getTime() : 0;
+        if (rightTime !== leftTime) {
+          return rightTime - leftTime;
+        }
+        const leftCreatedAt = left.createdAt ? left.createdAt.getTime() : Number.POSITIVE_INFINITY;
+        const rightCreatedAt = right.createdAt ? right.createdAt.getTime() : Number.POSITIVE_INFINITY;
+        if (leftCreatedAt !== rightCreatedAt) {
+          return leftCreatedAt - rightCreatedAt;
+        }
+        return 0;
+      });
+    }
+    return [
+      ...(welcomeEntry ? [welcomeEntry] : []),
+      ...entries,
+      ...(feedbackEntry ? [feedbackEntry] : []),
+    ];
   }
 
   function filteredConversationBlocks() {
     const query = messengerSearchQuery.trim().toLowerCase();
+    const feedbackEntry = feedbackConversationRowData();
     const blockEntries = !query
       ? sortedConversationBlocks()
       : sortedConversationBlocks().filter((entry) => {
+        if (entry.threadKind === FEEDBACK_THREAD_KIND) {
+          return true;
+        }
         const haystack = `${entry.title || ""} ${entry.previewText || ""}`.toLowerCase();
         return haystack.includes(query);
       });
+    const welcomeEntries = blockEntries.filter((entry) => entry.threadKind === "welcome");
+    const feedbackEntries = blockEntries.filter((entry) => entry.threadKind === FEEDBACK_THREAD_KIND);
+    const nonWelcomeEntries = blockEntries.filter(
+      (entry) => entry.threadKind !== "welcome" && entry.threadKind !== FEEDBACK_THREAD_KIND
+    );
     const statsEntry = statsConversationRowData();
     const statsHaystack = `${statsEntry.title} ${statsEntry.previewText}`.toLowerCase();
     return [
+      ...welcomeEntries,
       ...((!query || statsHaystack.includes(query)) ? [statsEntry] : []),
-      ...blockEntries,
+      ...nonWelcomeEntries,
+      ...(feedbackEntry ? feedbackEntries : []),
     ];
   }
 
@@ -2872,6 +3495,19 @@ if (previewRoot && previewDataNode) {
     }
     const targetTop = Math.max(messageElement.offsetTop - transcriptHeaderOffset(), 0);
     transcript.scrollTo({ top: targetTop, behavior: reducedMotionMedia.matches ? "auto" : "smooth" });
+  }
+
+  function scrollTranscriptToMessageId(messageId) {
+    if (!transcript || !messageId) {
+      return false;
+    }
+    const target = transcript.querySelector(`[data-message-id="${String(messageId)}"]`);
+    if (!(target instanceof HTMLElement)) {
+      return false;
+    }
+    scrollTranscriptToMessageTop(target);
+    requestTranscriptScrollButtonSync();
+    return true;
   }
 
   function latestTranscriptMessageCard() {
@@ -3174,6 +3810,115 @@ if (previewRoot && previewDataNode) {
     }
   }
 
+  function feedbackOptionParts(option) {
+    const value = String(option?.value ?? "").trim();
+    const label = String(option?.label || "").trim();
+    const prefix = value || (label.match(/^(\d+)/)?.[1] || "");
+    const strippedLabel = prefix && label.startsWith(`${prefix} `)
+      ? label.slice(prefix.length + 1)
+      : label;
+    return {
+      value: Number(option?.value || 0),
+      prefix,
+      label: strippedLabel || label,
+      fullLabel: label,
+    };
+  }
+
+  function renderFeedbackMessageMeta(article, labels = []) {
+    if (!article || !labels.length) {
+      return;
+    }
+    const meta = document.createElement("div");
+    meta.className = "preview-message-meta";
+    labels.filter(Boolean).forEach((labelText) => {
+      const pill = document.createElement("span");
+      pill.className = "preview-message-pill";
+      pill.textContent = labelText;
+      meta.appendChild(pill);
+    });
+    article.appendChild(meta);
+  }
+
+  function renderFeedbackPromptMessage(article, message) {
+    article.dataset.previewFeedbackPrompt = "true";
+    article.dataset.promptKey = String(message.prompt_key || "");
+    renderFeedbackMessageMeta(article, [
+      message.optional ? "Optional feedback" : "Course feedback",
+      message.prompt_type === "waq" ? "Written response" : "1 to 5 scale",
+    ]);
+
+    const header = document.createElement("div");
+    header.className = "preview-question-header";
+    const callout = document.createElement("div");
+    callout.className = "preview-question-callout";
+    callout.textContent = message.optional ? "Optional" : "Feedback";
+    header.appendChild(callout);
+    article.appendChild(header);
+    appendFormattedMessageContent(article, message.text || "");
+
+    if (message.prompt_type === "waq") {
+      const helper = document.createElement("p");
+      helper.className = "preview-message-sources";
+      helper.textContent = "Type your feedback below. You can skip if you prefer.";
+      article.appendChild(helper);
+      return article;
+    }
+
+    if (Array.isArray(message.options) && message.options.length) {
+      const optionsWrapper = document.createElement("div");
+      optionsWrapper.className = "preview-message-options preview-feedback-options";
+      message.options.forEach((option) => {
+        const optionParts = feedbackOptionParts(option);
+        const optionButton = document.createElement("button");
+        optionButton.type = "button";
+        optionButton.className = "preview-answer-chip preview-feedback-chip";
+        optionButton.innerHTML = `
+          <span class="preview-answer-chip-label">${optionParts.prefix}</span>
+          <span class="preview-answer-chip-text"></span>
+        `;
+        optionButton.querySelector(".preview-answer-chip-text").textContent = optionParts.label;
+        optionButton.disabled = requestInFlight;
+        optionButton.addEventListener("click", () => {
+          void postFeedbackAction("feedback_answer", {
+            prompt_key: message.prompt_key,
+            likert_value: optionParts.value,
+          });
+        });
+        optionsWrapper.appendChild(optionButton);
+      });
+      article.appendChild(optionsWrapper);
+    }
+
+    return article;
+  }
+
+  function renderFeedbackNoteMessage(article, message) {
+    article.classList.add("preview-message--feedback-note");
+    renderFeedbackMessageMeta(article, ["Course feedback", "Anonymous"]);
+    appendFormattedMessageContent(article, message.text || "");
+    return article;
+  }
+
+  function renderFeedbackCompletionMessage(article, message) {
+    article.classList.add("preview-message--feedback-complete");
+    renderFeedbackMessageMeta(article, ["Course feedback", "Anonymous"]);
+    appendFormattedMessageContent(article, message.text || "");
+    const actions = document.createElement("div");
+    actions.className = "preview-message-actions";
+    const restartButton = document.createElement("button");
+    restartButton.type = "button";
+    restartButton.className = "button secondary preview-feedback-restart-button";
+    restartButton.textContent = "Restart feedback";
+    restartButton.disabled = requestInFlight;
+    restartButton.addEventListener("click", () => {
+      void postFeedbackAction("feedback_restart");
+    });
+    actions.appendChild(restartButton);
+    article.appendChild(actions);
+    return article;
+  }
+
   function formatSelectedAnswers(options, selectedAnswers, flagged = false) {
     const normalizedAnswers = Array.isArray(selectedAnswers) ? selectedAnswers : [];
     const selectedText = normalizedAnswers.map((answer) => {
@@ -3307,6 +4052,114 @@ if (previewRoot && previewDataNode) {
     container.appendChild(paragraph);
   }
 
+  async function requestCurrentConversationQuiz(requestPayload = null, { reuseExistingLoading = false } = {}) {
+    if (requestInFlight) {
+      return false;
+    }
+    const threadId = currentConversationKey();
+    const reusingExistingLoading = Boolean(
+      reuseExistingLoading
+      && threadId
+      && autoNextQuestionWaitingThreadKey === String(threadId)
+    );
+    clearAutoNextQuestionTimer({ render: false, keepWaitingIndicator: reusingExistingLoading });
+    input?.blur();
+    if (threadId && !reusingExistingLoading) {
+      setQuizLoading(threadId, true);
+      renderTranscript();
+    }
+    let quizRequestSucceeded = false;
+    try {
+      quizRequestSucceeded = await postPreviewAction("quiz", requestPayload, {
+        keepAutoNextWaitingIndicator: reusingExistingLoading,
+        minDurationMs: 2000,
+        scrollMode: "question",
+      });
+    } finally {
+      clearAutoNextQuestionTimer({ render: false });
+      if (threadId) {
+        if (!reusingExistingLoading) {
+          setQuizLoading(threadId, false);
+        }
+        renderTranscript(quizRequestSucceeded ? "question" : "preserve");
+      }
+    }
+    return quizRequestSucceeded;
+  }
+
+  async function launchBlockQuiz(block, requestPayload = null) {
+    if (!block || requestInFlight) {
+      return false;
+    }
+    clearAutoNextQuestionTimer();
+    input?.blur();
+    activeBlockId = String(block.id);
+    if (messengerMobileMedia.matches) {
+      setMessengerMobileChatOpen(true);
+    }
+    renderPreview("preserve");
+    const threadId = currentConversationKey();
+    if (threadId) {
+      setQuizLoading(threadId, true);
+      renderTranscript("bottom");
+    }
+    let quizRequestSucceeded = false;
+    try {
+      quizRequestSucceeded = await postPreviewAction("quiz", requestPayload, {
+        minDurationMs: 2000,
+        scrollMode: "question",
+      });
+    } finally {
+      if (threadId) {
+        setQuizLoading(threadId, false);
+        renderTranscript(quizRequestSucceeded ? "question" : "preserve");
+      }
+    }
+    return quizRequestSucceeded;
+  }
+
+  function appendWelcomeQuizAction(actions, message) {
+    const quizCtaLabel = String(message?.welcome_quiz_cta_label || "").trim();
+    if (
+      (!message?.is_block_welcome && !message?.is_collection_welcome && !message?.is_course_help)
+      || !quizCtaLabel
+    ) {
+      return;
+    }
+    actions.classList.add("is-welcome-resource");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `button preview-welcome-action preview-welcome-action--primary${shouldShowStartHereOnboarding() ? " is-start-here" : ""}`;
+    button.textContent = quizCtaLabel;
+    button.disabled = requestInFlight;
+    button.addEventListener("click", () => {
+      if (message?.is_course_help) {
+        void launchWelcomeThreadQuiz();
+        return;
+      }
+      void requestCurrentConversationQuiz();
+    });
+    actions.appendChild(button);
+  }
+
+  function appendWelcomeResourceAction(actions, message) {
+    const resourceCtaLabel = String(message?.resource_cta_label || "").trim();
+    const welcomeBlock = findBlock(message?.thread_id || currentBlock()?.id || 0);
+    if (!message?.is_block_welcome || !resourceCtaLabel || !welcomeBlock || !Array.isArray(welcomeBlock.resources) || !welcomeBlock.resources.length) {
+      return;
+    }
+    actions.classList.add("is-welcome-resource");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "button secondary preview-welcome-action preview-welcome-action--secondary";
+    button.textContent = resourceCtaLabel;
+    button.disabled = requestInFlight;
+    button.addEventListener("click", () => {
+      appendResourceMessage("resources");
+    });
+    actions.appendChild(button);
+  }
+
   function appendQuestionCodeSnippet(container, message) {
     if (!container || !message?.is_coding_question || !message.code_snippet) {
       return;
@@ -3386,6 +4239,52 @@ if (previewRoot && previewDataNode) {
     actions.appendChild(furtherStudyButton);
   }
 
+  function resourceBlockForQuestionMessage(message) {
+    if (!message) {
+      return currentBlock();
+    }
+    const questionBlockId = Number(message.block_id || 0);
+    if (questionBlockId > 0) {
+      const matchingBlock = findBlock(questionBlockId);
+      if (matchingBlock) {
+        return matchingBlock;
+      }
+    }
+    const currentConversationBlock = currentBlock();
+    if (currentConversationBlock) {
+      return currentConversationBlock;
+    }
+    const blockLabel = String(message.block_label || "").trim();
+    if (!blockLabel) {
+      return null;
+    }
+    return (previewState.blocks || []).find((block) => String(block?.title || "").trim() === blockLabel) || null;
+  }
+
+  function appendQuestionResourcesAction(actions, message) {
+    if (!actions || !message) {
+      return;
+    }
+    const resourceBlock = resourceBlockForQuestionMessage(message);
+    if (!resourceBlock) {
+      return;
+    }
+    const resourceButton = document.createElement("button");
+    resourceButton.type = "button";
+    resourceButton.className = "preview-further-study-button";
+    resourceButton.textContent = "Resources";
+    resourceButton.disabled = requestInFlight;
+    resourceButton.addEventListener("click", () => {
+      appendInlineMessage(resourceMessagePayload(resourceBlock, "resources"), {
+        block: currentBlock(),
+        threadId: currentConversationKey(),
+        dedupeKey: `resource:${currentConversationKey()}:${resourceBlock.id}:resources`,
+        closeSidebarOnMobile: true,
+      });
+    });
+    actions.appendChild(resourceButton);
+  }
+
   function renderBlockSwitcher() {
     if (!blockSwitcher) {
       return;
@@ -3407,6 +4306,9 @@ if (previewRoot && previewDataNode) {
     blockSwitcher.innerHTML = "";
     if (isMessengerPreview) {
       const blocks = filteredConversationBlocks();
+      const startHereBlockId = shouldShowStartHereOnboarding()
+        ? String(firstAvailableConversationBlock()?.id || "")
+        : "";
       if (!blocks.length) {
         const emptyState = document.createElement("div");
         emptyState.className = "preview-messenger-empty-state";
@@ -3425,16 +4327,18 @@ if (previewRoot && previewDataNode) {
           const isActive = rowId === String(activeBlockId);
           const isSelectionPreview = !entry.isStats && entry.threadKind !== "collection" && isActive && isSidebarSelectionPreview(rowId);
           const coverageComplete = entry.threadKind === "block" && isCoverageComplete(entry.block?.metrics);
+          const showStartHereBadge = entry.threadKind === "block" && rowId === startHereBlockId;
           const row = document.createElement("button");
           row.type = "button";
-          row.className = `preview-conversation-row${isActive ? " is-active" : ""}${isSelectionPreview ? " is-selection-preview" : ""}`;
+          row.className = `preview-conversation-row${isActive ? " is-active" : ""}${isSelectionPreview ? " is-selection-preview" : ""}${coverageComplete ? " is-complete" : ""}${showStartHereBadge ? " is-start-here" : ""}`;
           row.dataset.blockId = rowId;
           row.innerHTML = `
             <span class="preview-conversation-avatar" aria-hidden="true"></span>
             <span class="preview-conversation-body">
               <span class="preview-conversation-head">
                 <strong class="preview-conversation-title"></strong>
-                ${coverageComplete ? '<span class="preview-conversation-complete" aria-label="Coverage complete">✓</span>' : ""}
+                ${showStartHereBadge ? '<span class="preview-conversation-start-badge">Start here</span>' : ""}
+                ${coverageComplete ? '<span class="preview-conversation-complete-badge" aria-label="Coverage complete"><span class="preview-conversation-complete" aria-hidden="true">✓</span><span class="preview-conversation-complete-label">100%</span></span>' : ""}
                 <span class="preview-conversation-time">${previewTimestamp || ""}</span>
               </span>
               <span class="preview-conversation-preview"></span>
@@ -3446,10 +4350,12 @@ if (previewRoot && previewDataNode) {
             avatarText,
             imageClass: "preview-conversation-avatar-image",
             isSquare: entry.isStats || entry.isSquare,
+            isAccent: entry.isAccent,
           });
           row.querySelector(".preview-conversation-title").textContent = rowTitle;
           row.querySelector(".preview-conversation-preview").textContent = previewText;
           row.addEventListener("click", () => {
+            clearAutoNextQuestionTimer();
             activeBlockId = rowId;
             if (entry.threadKind === "collection") {
               conversationListMode = "collections";
@@ -3477,10 +4383,14 @@ if (previewRoot && previewDataNode) {
       });
       return;
     }
+    const startHereBlockId = shouldShowStartHereOnboarding()
+      ? String(firstAvailableConversationBlock()?.id || "")
+      : "";
     (previewState.blocks || []).forEach((block) => {
       const isActive = String(block.id) === String(activeBlockId);
       const isSelectionPreview = isActive && isSidebarSelectionPreview(block.id);
       const coverageComplete = isCoverageComplete(block.metrics);
+      const showStartHereBadge = String(block.id) === startHereBlockId;
       const article = document.createElement("article");
       article.className = `preview-block-card${isActive ? " is-expanded is-active" : ""}${isSelectionPreview ? " is-selection-preview" : ""}`;
 
@@ -3497,6 +4407,10 @@ if (previewRoot && previewDataNode) {
       const titleText = document.createElement("span");
       titleText.className = "preview-block-title-text";
       titleText.textContent = String(block.title || "");
+      const startBadge = document.createElement("span");
+      startBadge.className = "preview-block-badge preview-block-start-badge";
+      startBadge.textContent = "Start here";
+      startBadge.hidden = !showStartHereBadge;
       const titleStatus = document.createElement("span");
       titleStatus.className = "preview-block-complete";
       titleStatus.setAttribute("aria-label", "Coverage complete");
@@ -3505,9 +4419,10 @@ if (previewRoot && previewDataNode) {
       const titleIcon = document.createElement("span");
       titleIcon.className = "preview-block-card-icon";
       titleIcon.setAttribute("aria-hidden", "true");
-      titleRow.append(titleText, titleStatus, titleIcon);
+      titleRow.append(titleText, startBadge, titleStatus, titleIcon);
       button.appendChild(titleRow);
       button.addEventListener("click", () => {
+        clearAutoNextQuestionTimer();
         activeBlockId = String(block.id);
         if (isMobileSidebar()) {
           scheduleSidebarAutoClose(block.id);
@@ -3529,6 +4444,55 @@ if (previewRoot && previewDataNode) {
       article.append(header, content);
       blockSwitcher.appendChild(article);
     });
+
+    const feedbackEntry = feedbackConversationRowData();
+    if (feedbackEntry) {
+      const isActive = isFeedbackView();
+      const article = document.createElement("article");
+      article.className = `preview-block-card preview-feedback-card${isActive ? " is-expanded is-active" : ""}`;
+
+      const controlsId = "preview-feedback-panel";
+      const header = document.createElement("div");
+      header.className = "preview-block-card-header";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "preview-block-card-toggle preview-feedback-card-toggle";
+      button.setAttribute("aria-expanded", isActive ? "true" : "false");
+      button.setAttribute("aria-controls", controlsId);
+      button.innerHTML = `
+        <span class="preview-feedback-card-avatar" aria-hidden="true">${feedbackEntry.avatarText}</span>
+        <span class="preview-feedback-card-copy">
+          <span class="preview-block-title-row">
+            <span class="preview-block-title-text">${feedbackEntry.title}</span>
+            <span class="preview-feedback-card-icon" aria-hidden="true"></span>
+          </span>
+          <span class="preview-feedback-card-subtitle">${feedbackEntry.previewText}</span>
+        </span>
+      `;
+      button.addEventListener("click", () => {
+        clearAutoNextQuestionTimer();
+        activeBlockId = FEEDBACK_THREAD_ID;
+        if (isMobileSidebar()) {
+          scheduleSidebarAutoClose(FEEDBACK_THREAD_ID);
+        } else {
+          clearSidebarAutoCloseTimer(true);
+        }
+        renderPreview();
+      });
+      header.appendChild(button);
+
+      const content = document.createElement("div");
+      content.id = controlsId;
+      content.className = "preview-block-card-content preview-feedback-card-content";
+      content.hidden = !isActive;
+      content.innerHTML = `
+        <p class="preview-feedback-card-note">${feedbackEntry.previewText}</p>
+        <p class="preview-feedback-card-meta">${feedbackConversation()?.estimated_duration_label || "About 1 minute"}</p>
+      `;
+
+      article.append(header, content);
+      blockSwitcher.appendChild(article);
+    }
     blockSwitcher.dataset.activeBlockId = String(activeBlockId);
     window.requestAnimationFrame(() => {
       if (!blockSwitcher) {
@@ -3547,6 +4511,9 @@ if (previewRoot && previewDataNode) {
     const feedbackClass =
       message.kind === "feedback" ? (message.correct ? " preview-feedback--correct" : " preview-feedback--incorrect") : "";
     article.className = `preview-message ${roleClass}${feedbackClass}`;
+    if (message?.id) {
+      article.dataset.messageId = String(message.id);
+    }
 
     if (message.kind === "question") {
       const renderOptions = questionRenderOptions(message);
@@ -3619,7 +4586,7 @@ if (previewRoot && previewDataNode) {
           submitSelectionButton.disabled = requestInFlight || !selections.length;
           submitSelectionButton.addEventListener("click", () => {
             const currentSelections = maqSelection(message.question_id);
-            void postPreviewAction("answer", {
+            void submitQuestionAnswer({
               question_id: message.question_id,
               answers: currentSelections,
             });
@@ -3638,7 +4605,7 @@ if (previewRoot && previewDataNode) {
             richText.appendInlineText(optionButton.querySelector(".preview-answer-chip-text"), option, renderOptions);
             optionButton.disabled = requestInFlight;
             optionButton.addEventListener("click", () => {
-              void postPreviewAction("answer", {
+              void submitQuestionAnswer({
                 question_id: message.question_id,
                 answer: option,
               });
@@ -3671,13 +4638,11 @@ if (previewRoot && previewDataNode) {
 
       const actions = document.createElement("div");
       actions.className = "preview-message-actions";
-      if (
-        message.answered
-        && !message.flagged
-        && Array.isArray(message.further_study_questions)
-        && message.further_study_questions.length
-      ) {
+      if (!message.flagged && Array.isArray(message.further_study_questions) && message.further_study_questions.length) {
         appendFurtherStudyAction(actions, message);
+      }
+      if (!message.flagged) {
+        appendQuestionResourcesAction(actions, message);
       }
       if (!hideFlagActions) {
         const flagButton = document.createElement("button");
@@ -3691,6 +4656,24 @@ if (previewRoot && previewDataNode) {
         actions.appendChild(flagButton);
       }
       article.appendChild(actions);
+      richText.renderMath(article);
+      return article;
+    }
+
+    if (message.kind === "feedback_prompt") {
+      renderFeedbackPromptMessage(article, message);
+      richText.renderMath(article);
+      return article;
+    }
+
+    if (message.kind === "feedback_note") {
+      renderFeedbackNoteMessage(article, message);
+      richText.renderMath(article);
+      return article;
+    }
+
+    if (message.kind === "feedback_completion") {
+      renderFeedbackCompletionMessage(article, message);
       richText.renderMath(article);
       return article;
     }
@@ -3790,6 +4773,34 @@ if (previewRoot && previewDataNode) {
           article.appendChild(list);
         }
 
+        return article;
+      }
+      if (message.resource_key === "resources") {
+        const list = document.createElement("ul");
+        list.className = "preview-resource-list";
+        const resourceBlock = findBlock(message.block_id || currentBlock()?.id || 0);
+        const resources = Array.isArray(resourceBlock?.resources)
+          ? resourceBlock.resources
+          : (Array.isArray(message.resources) ? message.resources : []);
+
+        if (!resources.length) {
+          const emptyItem = document.createElement("li");
+          emptyItem.textContent = "No resources yet.";
+          list.appendChild(emptyItem);
+        } else {
+          resources.forEach((resource) => {
+            const item = document.createElement("li");
+            const link = document.createElement("a");
+            link.href = String(resource.hyperlink || "");
+            link.textContent = String(resource.citation || resource.hyperlink || "Untitled resource");
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            item.appendChild(link);
+            list.appendChild(item);
+          });
+        }
+
+        article.appendChild(list);
         return article;
       }
       if (message.resource_key === "objectives") {
@@ -3961,9 +4972,66 @@ if (previewRoot && previewDataNode) {
         });
         return article;
       }
+      if (message.resource_key === "met_objectives") {
+        const groups = Array.isArray(message.objective_groups) ? message.objective_groups : [];
+        if (!groups.length) {
+          const empty = document.createElement("p");
+          empty.textContent = message.text || "No learning objectives have been met yet.";
+          article.appendChild(empty);
+          return article;
+        }
+
+        groups.forEach((group) => {
+          const section = document.createElement("section");
+          section.className = "preview-objective-group";
+
+          const heading = document.createElement("h3");
+          heading.className = "preview-objective-group-title";
+          heading.textContent = String(group.block_label || "Block");
+          section.appendChild(heading);
+
+          const list = document.createElement("ul");
+          list.className = "preview-objective-list";
+          const objectives = Array.isArray(group.objectives) ? group.objectives : [];
+
+          objectives.forEach((objective) => {
+            const item = document.createElement("li");
+            item.className = "preview-objective-item is-covered";
+
+            const tick = document.createElement("span");
+            tick.className = "preview-objective-status";
+            tick.setAttribute("aria-hidden", "true");
+            tick.textContent = "\u2713";
+
+            const code = document.createElement("span");
+            code.className = "preview-objective-code";
+            code.textContent = displayObjectiveCode(objective.code);
+
+            const body = document.createElement("div");
+            body.className = "preview-objective-body";
+            const text = document.createElement("span");
+            text.className = "preview-objective-text";
+            text.textContent = objective.text;
+            body.appendChild(text);
+
+            item.append(tick, code, body);
+            list.appendChild(item);
+          });
+
+          section.appendChild(list);
+          article.appendChild(section);
+        });
+        return article;
+      }
     }
 
-    if (message.role === "assistant" && message.kind === "text" && message.inline_cta_label) {
+    if (
+      message.role === "assistant"
+      && message.kind === "text"
+      && message.inline_cta_label
+      && !message.is_block_welcome
+      && !message.is_collection_welcome
+    ) {
       appendMessageTextWithInlineCta(article, message);
     } else {
       appendFormattedMessageContent(article, message.text || "");
@@ -3976,6 +5044,8 @@ if (previewRoot && previewDataNode) {
     if (message.role === "assistant" && message.kind === "text") {
       const actions = document.createElement("div");
       actions.className = "preview-message-actions";
+      appendWelcomeQuizAction(actions, message);
+      appendWelcomeResourceAction(actions, message);
       appendFurtherStudyAction(actions, message);
       if (actions.childElementCount) {
         article.appendChild(actions);
@@ -4013,7 +5083,7 @@ if (previewRoot && previewDataNode) {
       if (optimisticUserMessagesByBlock[threadId]) {
         messages.push(optimisticUserMessagesByBlock[threadId]);
       }
-      if (loadingMessagesByBlock[threadId]) {
+      if (transcriptShowsLoading(threadId)) {
         messages.push({
           id: `loading-project-${threadId}`,
           kind: "loading",
@@ -4047,7 +5117,7 @@ if (previewRoot && previewDataNode) {
       combined.push(optimisticUserMessagesByBlock[threadId]);
     }
 
-    if (threadId && loadingMessagesByBlock[threadId]) {
+    if (transcriptShowsLoading(threadId)) {
       combined.push({
         id: `loading-${threadId}`,
         kind: "loading",
@@ -4065,7 +5135,7 @@ if (previewRoot && previewDataNode) {
     const heading = document.createElement("div");
     heading.className = "preview-stats-panel-head";
 
-    const titleElement = document.createElement("h3");
+    const titleElement = document.createElement("div");
     titleElement.className = "preview-stats-panel-title";
     titleElement.textContent = title;
     heading.appendChild(titleElement);
@@ -4081,9 +5151,10 @@ if (previewRoot && previewDataNode) {
     return panel;
   }
 
-  function buildStatsSummaryCard(label, value, detail = "") {
+  function buildStatsSummaryCard(label, value, detail = "", tone = "neutral") {
     const card = document.createElement("div");
     card.className = "preview-stats-summary-card";
+    card.classList.add(`preview-stats-summary-card--${tone}`);
 
     const labelElement = document.createElement("span");
     labelElement.className = "preview-stats-summary-label";
@@ -4093,12 +5164,320 @@ if (previewRoot && previewDataNode) {
     valueElement.className = "preview-stats-summary-value";
     valueElement.textContent = value;
 
-    const detailElement = document.createElement("p");
+    const detailElement = document.createElement("div");
     detailElement.className = "preview-stats-summary-detail";
-    detailElement.textContent = detail;
+    if (detail instanceof Node) {
+      detailElement.appendChild(detail);
+    } else {
+      detailElement.textContent = detail;
+    }
 
     card.append(labelElement, valueElement, detailElement);
     return card;
+  }
+
+  function coverageSummaryDetail({
+    coveredObjectiveCount = 0,
+    totalObjectiveCount = 0,
+  } = {}) {
+    return `${coveredObjectiveCount} of ${totalObjectiveCount} learning objectives have been met.`;
+  }
+
+  function coveredObjectiveGroupsForStats() {
+    return (previewState.blocks || [])
+      .filter((block) => block?.counts_in_metrics !== false)
+      .map((block) => ({
+        block_label: String(block?.title || "Block"),
+        objectives: (Array.isArray(block.learning_objectives) ? block.learning_objectives : [])
+          .filter((objective) => Boolean(objective?.covered)),
+      }))
+      .filter((group) => group.objectives.length);
+  }
+
+  function coveredObjectiveIdsForStats(groups = coveredObjectiveGroupsForStats()) {
+    return groups
+      .flatMap((group) => Array.isArray(group.objectives) ? group.objectives : [])
+      .map((objective) => Number(objective?.id || 0))
+      .filter((id) => id > 0);
+  }
+
+  function metObjectivesMessagePayload() {
+    const objectiveGroups = coveredObjectiveGroupsForStats();
+    const coveredObjectiveIds = coveredObjectiveIdsForStats(objectiveGroups);
+    return {
+      block_label: "My Stats",
+      kind: "resource",
+      resource_key: "met_objectives",
+      resource_label: "Met learning objectives",
+      role: "assistant",
+      text: coveredObjectiveIds.length
+        ? `${formatCount(coveredObjectiveIds.length, "learning objective")} met so far.`
+        : "No learning objectives have been met yet.",
+      objective_groups: objectiveGroups,
+      covered_objective_ids: coveredObjectiveIds,
+    };
+  }
+
+  function appendMetObjectivesMessage() {
+    const payload = metObjectivesMessagePayload();
+    const objectiveIds = Array.isArray(payload.covered_objective_ids) ? payload.covered_objective_ids : [];
+    const objectiveKey = objectiveIds.length ? objectiveIds.join(",") : "none";
+    appendInlineMessage(payload, {
+      threadId: STATS_THREAD_ID,
+      dedupeKey: `stats:met-objectives:${objectiveKey}`,
+      closeSidebarOnMobile: true,
+    });
+  }
+
+  function buildCoverageSummaryDetail({
+    coveredObjectiveCount = 0,
+    totalObjectiveCount = 0,
+  } = {}) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "preview-stats-summary-link";
+    button.textContent = coverageSummaryDetail({ coveredObjectiveCount, totalObjectiveCount });
+    button.disabled = requestInFlight;
+    button.addEventListener("click", () => {
+      appendMetObjectivesMessage();
+    });
+    return button;
+  }
+
+  function coverageMetricRows(metrics = {}) {
+    const coveredObjectiveCount = Number(metrics.covered_objective_count || 0);
+    const totalObjectiveCount = Number(metrics.total_objective_count || 0);
+    const coverageProgressCount = Number(metrics.coverage_progress_count || 0);
+    const coverageTargetCount = Number(metrics.coverage_target_count || totalObjectiveCount || 0);
+    const rows = [
+      `Learning objectives covered: ${coveredObjectiveCount} of ${totalObjectiveCount} across the whole course`,
+    ];
+    if (coverageTargetCount > totalObjectiveCount) {
+      rows.push(`Coverage progress: ${coverageProgressCount} of ${coverageTargetCount} required correct answers across the whole course`);
+    }
+    return rows;
+  }
+
+  function buildStatsHero(stats, summary) {
+    const hero = document.createElement("section");
+    hero.className = "preview-stats-hero";
+
+    const eyebrow = document.createElement("span");
+    eyebrow.className = "preview-stats-hero-eyebrow";
+    eyebrow.textContent = "Course progress dashboard";
+
+    const title = document.createElement("div");
+    title.className = "preview-stats-title";
+    title.textContent = "My Stats";
+
+    const copy = document.createElement("p");
+    copy.className = "preview-stats-copy";
+    copy.textContent = Number(summary.completed_count || 0)
+      ? "A live snapshot of how your quiz practice is building mastery, coverage, and certificate progress."
+      : "Review the resources in each course block, then press Start to begin building mastery, coverage, and certificate progress.";
+
+    const meta = document.createElement("div");
+    meta.className = "preview-stats-hero-meta";
+
+    const updatedPill = document.createElement("span");
+    updatedPill.className = "preview-stats-hero-pill";
+    updatedPill.textContent = stats.latest_answered_at
+      ? `Updated ${formatConversationTimestamp(stats.latest_answered_at)}`
+      : "Awaiting first answer";
+
+    const answeredPill = document.createElement("span");
+    answeredPill.className = "preview-stats-hero-pill";
+    answeredPill.textContent = formatCount(Number(summary.completed_count || 0), "answered question");
+
+    const certificatePill = document.createElement("span");
+    certificatePill.className = "preview-stats-hero-pill";
+    const certificate = stats.certificate || {};
+    certificatePill.textContent = certificate.eligible ? "Certificate ready" : "Certificate in progress";
+
+    meta.append(updatedPill, answeredPill, certificatePill);
+    hero.append(eyebrow, title, copy, meta);
+    return hero;
+  }
+
+  function formatDurationLabel(seconds) {
+    const numericSeconds = Number(seconds);
+    if (!Number.isFinite(numericSeconds) || numericSeconds < 0) {
+      return "";
+    }
+    const roundedSeconds = Math.round(numericSeconds);
+    if (!roundedSeconds) {
+      return "0 sec";
+    }
+    if (roundedSeconds < 60) {
+      return `${roundedSeconds} sec`;
+    }
+    const hours = Math.floor(roundedSeconds / 3600);
+    const minutes = Math.floor((roundedSeconds % 3600) / 60);
+    const remainingSeconds = roundedSeconds % 60;
+    if (hours) {
+      const parts = [`${hours} hr${hours === 1 ? "" : "s"}`];
+      if (minutes) {
+        parts.push(`${minutes} min`);
+      } else if (remainingSeconds) {
+        parts.push(`${remainingSeconds} sec`);
+      }
+      return parts.join(" ");
+    }
+    if (!remainingSeconds) {
+      return `${minutes} min`;
+    }
+    return `${minutes} min ${remainingSeconds} sec`;
+  }
+
+  function buildStatsCertificatePanel(stats, summary) {
+    const certificate = stats.certificate || {};
+    const totalBlockCount = Number(certificate.total_block_count || 0);
+    const completedBlockCount = Number(certificate.completed_block_count || 0);
+    const eligible = Boolean(certificate.eligible);
+    const downloadUrl = String(certificate.download_url || "").trim();
+    const panel = document.createElement("section");
+    panel.className = "preview-stats-panel preview-stats-certificate";
+
+    const titleElement = document.createElement("div");
+    titleElement.className = "preview-stats-panel-title";
+    titleElement.textContent = "Certificate status";
+
+    const descriptionElement = document.createElement("p");
+    descriptionElement.className = "preview-stats-panel-description";
+    descriptionElement.textContent = "Once every counted course block reaches 100% coverage, your certificate becomes downloadable from My Stats.";
+
+    const statusRow = document.createElement("div");
+    statusRow.className = "preview-stats-certificate-status";
+
+    const badge = document.createElement("span");
+    badge.className = "preview-stats-certificate-badge";
+    if (eligible && downloadUrl) {
+      badge.classList.add("preview-stats-certificate-badge--ready");
+      badge.textContent = "Ready to download";
+    } else if (isTeacherPreview) {
+      badge.classList.add("preview-stats-certificate-badge--preview");
+      badge.textContent = "Preview only";
+    } else {
+      badge.classList.add("preview-stats-certificate-badge--locked");
+      badge.textContent = "Locked";
+    }
+
+    const progress = document.createElement("strong");
+    progress.className = "preview-stats-certificate-progress";
+    progress.textContent = totalBlockCount
+      ? `${completedBlockCount} of ${totalBlockCount} course blocks complete`
+      : "No counted course blocks yet";
+
+    statusRow.append(badge, progress);
+
+    const meter = document.createElement("div");
+    meter.className = "preview-stats-certificate-meter";
+    const meterFill = document.createElement("span");
+    meterFill.className = "preview-stats-certificate-meter-fill";
+    meterFill.style.width = `${totalBlockCount ? Math.max(0, Math.min(100, (completedBlockCount / totalBlockCount) * 100)) : 100}%`;
+    meter.appendChild(meterFill);
+
+    const copy = document.createElement("p");
+    copy.className = "preview-stats-certificate-copy";
+    if (eligible && downloadUrl) {
+      copy.textContent = "You have completed every course block. Your certificate is ready to download.";
+    } else if (isTeacherPreview) {
+      copy.textContent = "Student-facing views will unlock the certificate download once every counted course block reaches 100% coverage.";
+    } else if (!Number(summary.completed_count || 0)) {
+      copy.textContent = "Review the course resources, then press Start to begin building coverage toward your certificate.";
+    } else {
+      copy.textContent = "Keep working through the remaining course blocks. As soon as each counted block reaches 100% coverage, the certificate unlocks here.";
+    }
+    panel.append(titleElement, descriptionElement, statusRow, meter, copy);
+
+    if (eligible && downloadUrl) {
+      const actionLink = document.createElement("a");
+      actionLink.className = "preview-stats-certificate-cta";
+      actionLink.href = downloadUrl;
+      actionLink.textContent = "Download certificate";
+      actionLink.setAttribute("download", "");
+      panel.appendChild(actionLink);
+    }
+
+    return panel;
+  }
+
+  function buildStatsCvPanel(stats) {
+    const cvEntry = stats.cv_entry || {};
+    const description = String(cvEntry.description || "").trim()
+      || "Use this wording as a starting point for your CV, applications or LinkedIn profile.";
+    const entryText = String(cvEntry.entry_text || "").trim();
+    const competencies = Array.isArray(cvEntry.competencies)
+      ? cvEntry.competencies
+        .map((item) => String(item || "").trim())
+        .filter(Boolean)
+      : [];
+    const competenciesLabel = String(cvEntry.competencies_label || "").trim() || "Key GAI employability skills";
+    const note = String(cvEntry.note || "").trim();
+
+    if (!entryText && !competencies.length && !note) {
+      return null;
+    }
+
+    const panel = document.createElement("section");
+    panel.className = "preview-stats-panel preview-stats-cv-panel";
+
+    const titleElement = document.createElement("div");
+    titleElement.className = "preview-stats-panel-title";
+    titleElement.textContent = "Recommended CV entry";
+
+    const descriptionElement = document.createElement("p");
+    descriptionElement.className = "preview-stats-panel-description";
+    descriptionElement.textContent = description;
+
+    panel.append(titleElement, descriptionElement);
+
+    if (entryText) {
+      const entryCard = document.createElement("div");
+      entryCard.className = "preview-stats-cv-entry";
+
+      const entryLabel = document.createElement("span");
+      entryLabel.className = "preview-stats-cv-entry-label";
+      entryLabel.textContent = "Suggested wording";
+
+      const entryCopy = document.createElement("p");
+      entryCopy.className = "preview-stats-cv-entry-text";
+      richText.appendInlineText(entryCopy, entryText);
+
+      entryCard.append(entryLabel, entryCopy);
+      panel.appendChild(entryCard);
+    }
+
+    if (competencies.length) {
+      const skillSection = document.createElement("div");
+      skillSection.className = "preview-stats-cv-skills";
+
+      const skillTitle = document.createElement("strong");
+      skillTitle.className = "preview-stats-cv-skill-title";
+      skillTitle.textContent = competenciesLabel;
+
+      const skillList = document.createElement("ul");
+      skillList.className = "preview-stats-cv-skill-list";
+
+      competencies.forEach((competency) => {
+        const skill = document.createElement("li");
+        skill.className = "preview-stats-cv-skill";
+        skill.textContent = competency;
+        skillList.appendChild(skill);
+      });
+
+      skillSection.append(skillTitle, skillList);
+      panel.appendChild(skillSection);
+    }
+
+    if (note) {
+      const noteElement = document.createElement("p");
+      noteElement.className = "preview-stats-cv-note";
+      noteElement.textContent = note;
+      panel.appendChild(noteElement);
+    }
+
+    return panel;
   }
 
   function statsChartPointData(points) {
@@ -4260,10 +5639,19 @@ if (previewRoot && previewDataNode) {
   }
 
   function buildStatsBreakdownPanel(stats) {
-    const panel = buildStatsPanel(
-      "Mastery by question type",
-      "Compare how each question format is going so far.",
-    );
+    const panel = document.createElement("section");
+    panel.className = "preview-stats-panel preview-stats-breakdown-panel";
+
+    const titleElement = document.createElement("div");
+    titleElement.className = "preview-stats-panel-title";
+    titleElement.textContent = "Mastery by question type";
+
+    const descriptionElement = document.createElement("p");
+    descriptionElement.className = "preview-stats-panel-description";
+    descriptionElement.textContent = "Compare your mastery of each question type.";
+
+    panel.append(titleElement, descriptionElement);
+
     const breakdown = Array.isArray(stats.question_type_mastery) ? stats.question_type_mastery : [];
     if (!breakdown.length) {
       const emptyState = document.createElement("p");
@@ -4313,6 +5701,82 @@ if (previewRoot && previewDataNode) {
     return panel;
   }
 
+  function buildStatsIntegrityPanel(stats, summary) {
+    const panel = buildStatsPanel(
+      "Coverage integrity",
+      "Answers still receive feedback if the page is left, but they only count toward coverage when the question stays open here until submission.",
+    );
+    const navigationEvents = stats.navigation_events || {};
+    const recentEvents = Array.isArray(navigationEvents.recent) ? navigationEvents.recent : [];
+    const totalCount = Number(navigationEvents.total_count || summary.navigation_away_event_count || 0);
+    const disqualifiedAnswerCount = Number(summary.coverage_disqualified_answer_count || 0);
+
+    const summaryRow = document.createElement("div");
+    summaryRow.className = "preview-stats-integrity-summary";
+
+    const pageAwayPill = document.createElement("span");
+    pageAwayPill.className = "preview-stats-integrity-pill";
+    pageAwayPill.textContent = totalCount
+      ? formatCount(totalCount, "page-away event")
+      : "No page-away events";
+
+    const coveragePill = document.createElement("span");
+    coveragePill.className = "preview-stats-integrity-pill";
+    coveragePill.textContent = disqualifiedAnswerCount
+      ? `${formatCount(disqualifiedAnswerCount, "answer")} not counted toward coverage`
+      : "No coverage exclusions";
+
+    summaryRow.append(pageAwayPill, coveragePill);
+    panel.appendChild(summaryRow);
+
+    if (!recentEvents.length) {
+      const emptyState = document.createElement("p");
+      emptyState.className = "preview-stats-empty";
+      emptyState.textContent = "No page-away events detected during active questions.";
+      panel.appendChild(emptyState);
+      return panel;
+    }
+
+    const list = document.createElement("div");
+    list.className = "preview-stats-integrity-list";
+
+    recentEvents.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "preview-stats-integrity-row";
+
+      const title = document.createElement("strong");
+      const blockTitle = String(item.block_title || "").trim();
+      title.textContent = blockTitle || "Active question";
+
+      const meta = document.createElement("span");
+      const occurredAt = formatConversationTimestamp(item.occurred_at || "");
+      const questionType = String(item.question_type_label || "").trim();
+      meta.textContent = occurredAt
+        ? `Left page ${occurredAt}${questionType ? ` · ${questionType}` : ""}`
+        : `Left page during an active question${questionType ? ` · ${questionType}` : ""}`;
+
+      const status = document.createElement("p");
+      status.textContent = item.status || "Feedback given, coverage not awarded.";
+
+      const objectiveText = String(item.learning_objective_text || "").trim();
+      const objectiveCode = String(item.learning_objective_code || "").trim();
+      if (objectiveText || objectiveCode) {
+        const objective = document.createElement("p");
+        objective.className = "preview-stats-integrity-objective";
+        objective.textContent = objectiveText
+          ? `Learning objective${objectiveCode ? ` ${objectiveCode}` : ""}: ${objectiveText}`
+          : `Learning objective: ${objectiveCode}`;
+        row.append(title, meta, objective, status);
+      } else {
+        row.append(title, meta, status);
+      }
+      list.appendChild(row);
+    });
+
+    panel.appendChild(list);
+    return panel;
+  }
+
   function syncStatsViewport(scrollMode = "bottom", previousScrollTop = 0) {
     if (!transcript) {
       return;
@@ -4338,34 +5802,83 @@ if (previewRoot && previewDataNode) {
     const coverageProgressCount = Number(summary.coverage_progress_count || 0);
     const coverageTargetCount = Number(summary.coverage_target_count || totalObjectiveCount || 0);
     const longestStreak = Number(summary.longest_streak || 0);
+    const totalEngagementSeconds = Number(summary.total_engagement_seconds);
+    const averageQuestionSeconds = Number(summary.average_question_seconds);
+    const engagementQuestionCount = Number(summary.engagement_question_count || summary.timed_question_count || 0);
+    const engagementOutlierCount = Number(summary.engagement_outlier_count || 0);
+    const cvPanel = buildStatsCvPanel(stats);
+    const hasEngagementTime = engagementQuestionCount > 0 && Number.isFinite(totalEngagementSeconds);
+    const averageQuestionLabel = Number.isFinite(averageQuestionSeconds)
+      ? formatDurationLabel(averageQuestionSeconds)
+      : "";
+    let engagementDetail = "Appears after your first timed quiz response.";
+    if (hasEngagementTime) {
+      engagementDetail = `Across ${formatCount(engagementQuestionCount, "timed question")}`;
+      if (averageQuestionLabel) {
+        engagementDetail += `; avg ${averageQuestionLabel} per question`;
+      }
+      engagementDetail += ".";
+      if (engagementOutlierCount > 0) {
+        engagementDetail += ` ${formatCount(engagementOutlierCount, "question over 5 minutes", "questions over 5 minutes")} excluded.`;
+      }
+    }
 
     transcript.innerHTML = "";
 
     const article = document.createElement("article");
-    article.className = "preview-message preview-message--assistant";
+    article.className = "preview-message preview-message--stats";
 
-    const intro = document.createElement("p");
-    intro.className = "preview-message-paragraph";
-    intro.textContent = completedCount
-      ? "My Stats is calculated from your answered questions across the course:"
-      : "You have not answered any questions yet. These metrics will update as you work through the course:";
+    const shell = document.createElement("div");
+    shell.className = "preview-stats-shell";
 
-    const list = document.createElement("ul");
-    list.className = "preview-message-list";
-    [
-      `Mastery % - ${formatPercentage(summary.mastery)} (${correctCount} correct of ${completedCount} attempted).`,
-      coverageTargetCount > totalObjectiveCount
-        ? `Coverage % - ${formatPercentage(summary.coverage)} (${coverageProgressCount} of ${coverageTargetCount} required correct objective hits completed).`
-        : `Coverage % - ${formatPercentage(summary.coverage)} (${coveredObjectiveCount} of ${totalObjectiveCount} objectives covered).`,
-      `Longest streak - ${longestStreak}.`,
-    ].forEach((text) => {
-      const item = document.createElement("li");
-      item.className = "preview-message-list-item";
-      item.textContent = text;
-      list.appendChild(item);
-    });
+    const summaryGrid = document.createElement("section");
+    summaryGrid.className = "preview-stats-summary-grid";
+    summaryGrid.append(
+      buildStatsSummaryCard(
+        "Mastery",
+        formatPercentage(summary.mastery),
+        completedCount
+          ? `${correctCount} correct from ${formatCount(completedCount, "answered question")}.`
+          : "Answer your first quiz question to start tracking mastery.",
+        "mastery",
+      ),
+      buildStatsSummaryCard(
+        "Coverage",
+        formatPercentage(summary.coverage),
+        buildCoverageSummaryDetail({
+          coveredObjectiveCount,
+          totalObjectiveCount,
+        }),
+        "coverage",
+      ),
+      buildStatsSummaryCard(
+        "Longest streak",
+        longestStreak ? formatCount(longestStreak, "correct answer") : "Not yet",
+        longestStreak
+          ? "Your best run of correct answers without a miss."
+          : "Build a streak by answering questions correctly in a row.",
+        "streak",
+      ),
+      buildStatsSummaryCard(
+        "Total Engagement Time",
+        hasEngagementTime
+          ? formatDurationLabel(totalEngagementSeconds)
+          : "Not yet",
+        engagementDetail,
+        "speed",
+      ),
+    );
 
-    article.append(intro, list);
+    shell.append(
+      buildStatsHero(stats, summary),
+      summaryGrid,
+      buildStatsCertificatePanel(stats, summary),
+      ...(showStatsIntegrityPanel ? [buildStatsIntegrityPanel(stats, summary)] : []),
+      ...(cvPanel ? [cvPanel] : []),
+      buildStatsBreakdownPanel(stats),
+    );
+
+    article.appendChild(shell);
     appendMessageTimestamp(article, { created_at: stats.latest_answered_at || "" });
     transcript.appendChild(article);
     threadInlineMessages(STATS_THREAD_ID)
@@ -4424,6 +5937,20 @@ if (previewRoot && previewDataNode) {
         resource_label: "Description",
         role: "assistant",
         text: block.summary || "No description yet.",
+      };
+    }
+
+    if (resource === "resources") {
+      const resources = Array.isArray(block.resources) ? block.resources : [];
+      return {
+        block_id: block.id,
+        block_label: block.title,
+        kind: "resource",
+        resource_key: "resources",
+        resource_label: "Resources",
+        role: "assistant",
+        text: "These resources were used to generate the questions for this block.",
+        resources,
       };
     }
 
@@ -4533,9 +6060,7 @@ if (previewRoot && previewDataNode) {
       payload.text = `Average coverage is the mean block coverage across ${liveBlockLabel}.`;
       payload.metric_rows = [
         `Displayed score: ${formatPercentage(metrics.coverage)}`,
-        Number(metrics.coverage_target_count || 0) > Number(metrics.total_objective_count || 0)
-          ? `Coverage progress: ${metrics.coverage_progress_count || 0} of ${metrics.coverage_target_count || 0} required correct objective hits across the whole course`
-          : `Learning objectives covered: ${metrics.covered_objective_count || 0} of ${metrics.total_objective_count || 0} across the whole course`,
+        ...coverageMetricRows(metrics),
       ];
       return payload;
     }
@@ -4555,6 +6080,21 @@ if (previewRoot && previewDataNode) {
     }
 
     const inlineMessages = threadInlineMessages(resolvedThreadId);
+    const existingMessage = dedupeKey
+      ? inlineMessages.find((message) => message?._dedupe_key === dedupeKey)
+      : null;
+    if (existingMessage) {
+      if (!scrollTranscriptToMessageId(existingMessage.id)) {
+        renderTranscript();
+        window.requestAnimationFrame(() => {
+          scrollTranscriptToMessageId(existingMessage.id);
+        });
+      }
+      if (closeSidebarOnMobile && isMobileSidebar()) {
+        setSidebarOpen(false);
+      }
+      return existingMessage;
+    }
     const lastMessage = inlineMessages[inlineMessages.length - 1];
     if (dedupeKey && lastMessage?._dedupe_key === dedupeKey) {
       scrollTranscriptToBottom();
@@ -4828,9 +6368,11 @@ if (previewRoot && previewDataNode) {
 
   function renderPreview(scrollMode = "bottom") {
     const statsView = isStatsView();
+    const welcome = welcomeConversation();
+    const feedbackThread = feedbackConversation();
     const block = currentBlock();
     const collection = currentCollection();
-    if (!statsView && !block && !collection) {
+    if (!statsView && !welcome && !feedbackThread && !block && !collection) {
       return;
     }
     closeObjectiveMenus();
@@ -4838,6 +6380,14 @@ if (previewRoot && previewDataNode) {
     if (statsView) {
       closeHeaderMenu();
       closeQuizMenu();
+      closeFlagSheet();
+      closeGuardrailSheet();
+      persistActiveBlockId(activeBlockId);
+    } else if (isWelcomeView()) {
+      closeFlagSheet();
+      closeGuardrailSheet();
+      persistActiveBlockId(activeBlockId);
+    } else if (isFeedbackView()) {
       closeFlagSheet();
       closeGuardrailSheet();
       persistActiveBlockId(activeBlockId);
@@ -4865,10 +6415,94 @@ if (previewRoot && previewDataNode) {
         avatarText: statsConversation.avatarText,
         imageClass: "preview-chat-header-avatar-image",
         isSquare: true,
+        isAccent: true,
       });
       if (activeBlockMeta) {
         activeBlockMeta.hidden = !isMessengerPreview;
         activeBlockMeta.textContent = statsHeaderMetaText();
+      }
+      if (headerMenu) {
+        headerMenu.hidden = true;
+      }
+      syncHeaderMenuResourceVisibility("none");
+      if (headerCoverage && headerCoverageFill) {
+        headerCoverage.hidden = true;
+        headerCoverageFill.style.width = "0%";
+        headerCoverage.setAttribute("aria-valuenow", "0");
+        headerCoverage.setAttribute("aria-valuetext", "Coverage unavailable");
+        headerCoverage.removeAttribute("title");
+      }
+      if (form) {
+        form.hidden = false;
+      }
+      renderCourseMetrics();
+      renderBlockSwitcher();
+      renderProjectSwitcher();
+      renderProjectPanel();
+      renderTranscript(scrollMode);
+      scheduleMessengerHeaderHeightSync();
+      syncComposerInputFromState();
+      syncComposerState();
+      updateComposerClearance();
+      return;
+    }
+
+    if (isWelcomeView() && welcome) {
+      const conversation = welcomeConversationRowData();
+      if (activeBlockTitle) {
+        activeBlockTitle.textContent = conversation?.title || "Welcome and Help";
+      }
+      setAvatarContent(activeBlockAvatar, {
+        avatarUrl: "",
+        avatarText: "?",
+        imageClass: "preview-chat-header-avatar-image",
+        isSquare: false,
+        isAccent: true,
+      });
+      if (activeBlockMeta) {
+        activeBlockMeta.hidden = !isMessengerPreview;
+        activeBlockMeta.textContent = "Course guide";
+      }
+      if (headerMenu) {
+        headerMenu.hidden = true;
+      }
+      syncHeaderMenuResourceVisibility("none");
+      if (headerCoverage && headerCoverageFill) {
+        headerCoverage.hidden = true;
+        headerCoverageFill.style.width = "0%";
+        headerCoverage.setAttribute("aria-valuenow", "0");
+        headerCoverage.setAttribute("aria-valuetext", "Coverage unavailable");
+        headerCoverage.removeAttribute("title");
+      }
+      if (form) {
+        form.hidden = false;
+      }
+      renderCourseMetrics();
+      renderBlockSwitcher();
+      renderProjectSwitcher();
+      renderProjectPanel();
+      renderTranscript(scrollMode);
+      scheduleMessengerHeaderHeightSync();
+      syncComposerInputFromState();
+      syncComposerState();
+      updateComposerClearance();
+      return;
+    }
+
+    if (isFeedbackView() && feedbackThread) {
+      if (activeBlockTitle) {
+        activeBlockTitle.textContent = feedbackThread.title || "Course Feedback";
+      }
+      setAvatarContent(activeBlockAvatar, {
+        avatarUrl: feedbackThread.avatar_url || "",
+        avatarText: feedbackThread.avatar_text || "FB",
+        imageClass: "preview-chat-header-avatar-image",
+        isSquare: true,
+        isAccent: true,
+      });
+      if (activeBlockMeta) {
+        activeBlockMeta.hidden = !isMessengerPreview;
+        activeBlockMeta.textContent = feedbackThread.anonymous_note || "All feedback is anonymous.";
       }
       if (headerMenu) {
         headerMenu.hidden = true;
@@ -4913,7 +6547,7 @@ if (previewRoot && previewDataNode) {
         activeBlockMeta.hidden = !isMessengerPreview;
         activeBlockMeta.textContent = conversation.previewTimestamp
           ? `Last activity ${conversation.previewTimestamp}`
-          : "Tap Quiz to start this conversation.";
+          : "Press Start to begin this topic group.";
       }
       if (headerMenu) {
         headerMenu.hidden = false;
@@ -4967,7 +6601,7 @@ if (previewRoot && previewDataNode) {
       activeBlockMeta.hidden = !isMessengerPreview;
       activeBlockMeta.textContent = conversation.previewTimestamp
         ? `Last activity ${conversation.previewTimestamp}`
-        : "Tap Quiz to start this conversation.";
+        : "Press Start to begin this topic.";
     }
     if (headerMenu) {
       headerMenu.hidden = false;
@@ -5084,11 +6718,226 @@ if (previewRoot && previewDataNode) {
     }
   }
 
+  function pendingNavigationEventTarget() {
+    const question = pendingQuestion();
+    const block = currentActionBlock();
+    if (!question || !block || requestInFlight) {
+      return null;
+    }
+    const threadKind = isCollectionView() ? "collection" : "block";
+    const threadId = isCollectionView() ? Number(currentCollectionId() || 0) : Number(block.id || 0);
+    if (!threadId) {
+      return null;
+    }
+    return {
+      blockId: Number(block.id || 0),
+      questionId: Number(question.question_id || 0),
+      threadKind,
+      threadId,
+    };
+  }
+
+  function pageAwayEventKey(target, eventType = "") {
+    const eventGroup = eventType === "window_blur"
+      ? "focus_lost"
+      : (document.visibilityState === "hidden" ? "hidden" : "unload");
+    return target
+      ? `${target.threadKind}:${target.threadId}:${target.questionId}:${eventGroup}`
+      : "";
+  }
+
+  function queuedPageAwayEvents() {
+    try {
+      const parsed = JSON.parse(window.sessionStorage.getItem(pageAwayQueueStorageKey) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_error) {
+      return [];
+    }
+  }
+
+  function storeQueuedPageAwayEvents(events) {
+    try {
+      if (events.length) {
+        window.sessionStorage.setItem(pageAwayQueueStorageKey, JSON.stringify(events.slice(-20)));
+      } else {
+        window.sessionStorage.removeItem(pageAwayQueueStorageKey);
+      }
+    } catch (_error) {
+      return;
+    }
+  }
+
+  function queuePageAwayEvent(blockId, payload) {
+    const nextEvents = queuedPageAwayEvents();
+    nextEvents.push({ blockId, payload });
+    storeQueuedPageAwayEvents(nextEvents);
+  }
+
+  function sendNavigationEvent(blockId, payload, { keepalive = false, queueOnFailure = true } = {}) {
+    if (!blockId || !payload?.question_id) {
+      return Promise.resolve(false);
+    }
+    return fetch(actionUrl(blockId, "navigation_event"), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRFToken": getCsrfToken(),
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      body: JSON.stringify(payload),
+      credentials: "same-origin",
+      keepalive,
+    })
+      .then((response) => response.ok)
+      .catch(() => {
+        if (queueOnFailure) {
+          queuePageAwayEvent(blockId, payload);
+        }
+        return false;
+      });
+  }
+
+  function recordPageAwayEvent(eventType, { keepalive = false } = {}) {
+    const target = pendingNavigationEventTarget();
+    if (!target) {
+      return;
+    }
+    const awayKey = pageAwayEventKey(target, eventType);
+    if (!awayKey || pageAwaySentKeys.has(awayKey)) {
+      return;
+    }
+    pageAwaySentKeys.add(awayKey);
+    const payload = {
+      question_id: target.questionId,
+      thread_kind: target.threadKind,
+      thread_id: target.threadId,
+      event_type: eventType,
+      client_occurred_at: new Date().toISOString(),
+    };
+    void sendNavigationEvent(target.blockId, payload, { keepalive });
+  }
+
+  function clearPageAwayBlurTimer() {
+    if (!pageAwayBlurTimer) {
+      return;
+    }
+    window.clearTimeout(pageAwayBlurTimer);
+    pageAwayBlurTimer = 0;
+  }
+
+  function schedulePageAwayBlurEvent() {
+    clearPageAwayBlurTimer();
+    pageAwayBlurTimer = window.setTimeout(() => {
+      pageAwayBlurTimer = 0;
+      if (document.visibilityState === "visible") {
+        recordPageAwayEvent("window_blur", { keepalive: true });
+      }
+    }, 150);
+  }
+
+  function flushQueuedPageAwayEvents() {
+    const queuedEvents = queuedPageAwayEvents();
+    if (!queuedEvents.length) {
+      return;
+    }
+    storeQueuedPageAwayEvents([]);
+    queuedEvents.forEach((event) => {
+      void sendNavigationEvent(event.blockId, event.payload, { queueOnFailure: true });
+    });
+  }
+
+  function feedbackActionUrl(action) {
+    return feedbackActionUrlTemplate ? feedbackActionUrlTemplate.replace("ACTION", action) : "";
+  }
+
+  function updateFeedbackThreadFromResponse(payload) {
+    const feedbackThread = feedbackConversation();
+    const baseThread = normalizeFeedbackThreadState(payload?.thread || feedbackThread || defaultFeedbackThread());
+    if (!baseThread) {
+      return;
+    }
+    const currentTranscript = Array.isArray(feedbackThread?.transcript)
+      ? feedbackThread.transcript.map((message) => ({ ...message }))
+      : [];
+    const nextMessages = Array.isArray(payload?.messages)
+      ? payload.messages.map((message, index) => ({
+        ...message,
+        created_at: message.created_at || new Date(Date.now() + index).toISOString(),
+      }))
+      : [];
+    const transcript = payload?.reset ? nextMessages : [...currentTranscript, ...nextMessages];
+    previewState.course.feedback_thread = normalizeFeedbackThreadState(
+      {
+        ...baseThread,
+        status: String(payload?.status || feedbackThread?.status || "idle"),
+        preview_text: String(
+          payload?.preview_text || feedbackPreviewText(payload?.status || feedbackThread?.status || "idle")
+        ),
+        transcript,
+      },
+      baseThread,
+    );
+    saveFeedbackThreadState(previewState.course.feedback_thread);
+  }
+
+  async function postFeedbackAction(action, payload = {}, options = {}) {
+    const url = feedbackActionUrl(action);
+    if (!url) {
+      return false;
+    }
+    clearAutoNextQuestionTimer();
+    setStatus("");
+    clearWaqDraftTimer();
+    waqDraftRequestId += 1;
+    abortWaqDraftRequest();
+    setComposerDisabled(true);
+    let succeeded = false;
+    try {
+      const responsePromise = fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRFToken": getCsrfToken(),
+          "X-Requested-With": "XMLHttpRequest",
+        },
+        body: JSON.stringify(payload || {}),
+        credentials: "same-origin",
+      });
+      const minimumDelayPromise = options.minDurationMs
+        ? new Promise((resolve) => window.setTimeout(resolve, options.minDurationMs))
+        : Promise.resolve();
+      const [response] = await Promise.all([responsePromise, minimumDelayPromise]);
+      const data = await response.json();
+      if (!response.ok || !data.ok) {
+        throw new Error(data.error || "Unable to update feedback right now.");
+      }
+      updateFeedbackThreadFromResponse(data.feedback || {});
+      renderPreview(options.scrollMode || "bottom");
+      succeeded = true;
+    } catch (error) {
+      setStatus(friendlyStatusMessage(error));
+      if (typeof options.onError === "function") {
+        options.onError(error);
+      }
+    } finally {
+      setComposerDisabled(false);
+      if (options.focusComposer) {
+        input?.focus();
+      }
+      syncComposerState();
+    }
+    return succeeded;
+  }
+
   async function postPreviewAction(action, payload = null, options = {}) {
     const block = currentActionBlock();
     if (!block) {
       return false;
     }
+    clearAutoNextQuestionTimer({
+      render: !options.keepAutoNextWaitingIndicator,
+      keepWaitingIndicator: Boolean(options.keepAutoNextWaitingIndicator),
+    });
     setStatus("");
     clearWaqDraftTimer();
     waqDraftRequestId += 1;
@@ -5124,12 +6973,22 @@ if (previewRoot && previewDataNode) {
       }
       removeCalculatorInlineMessages(previewThreadKey(data.preview) || String(block.id || ""));
       previewState = data.preview;
+      applyStoredFeedbackThread(previewState);
       activeBlockId = previewThreadKey(data.preview) || String(data.preview.active_block_id || block.id);
       clearAnsweredQuestionSelections();
+      if (action === "quiz" && pendingQuestion(currentConversationEntry())) {
+        savePracticeStartGuidanceComplete(true);
+      }
       renderPreview(options.scrollMode || "bottom");
+      if (action === "answer") {
+        scheduleAutoNextQuestion({
+          questionId: String(requestPayload.question_id || ""),
+          threadKey: currentConversationKey(),
+        });
+      }
       succeeded = true;
     } catch (error) {
-      setStatus(error.message || "Unable to update right now.");
+      setStatus(friendlyStatusMessage(error));
       if (typeof options.onError === "function") {
         options.onError(error);
       }
@@ -5143,11 +7002,45 @@ if (previewRoot && previewDataNode) {
     return succeeded;
   }
 
+  async function submitQuestionAnswer(answerPayload, {
+    focusComposer = false,
+    minDurationMs = 0,
+    optimisticText = "",
+    scrollMode = "bottom",
+  } = {}) {
+    const threadId = currentConversationKey();
+    if (threadId) {
+      if (optimisticText) {
+        setOptimisticUserMessage(threadId, optimisticText);
+      }
+      setQuizLoading(threadId, true);
+      renderTranscript("bottom");
+    }
+    let succeeded = false;
+    try {
+      succeeded = await postPreviewAction("answer", answerPayload, {
+        focusComposer,
+        minDurationMs,
+        scrollMode,
+      });
+    } finally {
+      if (threadId) {
+        if (optimisticText) {
+          setOptimisticUserMessage(threadId, "");
+        }
+        setQuizLoading(threadId, false);
+        renderTranscript(succeeded ? scrollMode : "preserve");
+      }
+    }
+    return succeeded;
+  }
+
   async function sendCourseChatQuestion(questionText, { clearComposer = false, focusComposer = true, closeSidebarOnMobile = false } = {}) {
     const trimmed = String(questionText || "").trim();
     if (!trimmed || requestInFlight) {
       return;
     }
+    clearAutoNextQuestionTimer();
 
     const actionBlock = currentActionBlock();
     if (!actionBlock) {
@@ -5178,9 +7071,51 @@ if (previewRoot && previewDataNode) {
     }
   }
 
+  async function launchWelcomeThreadQuiz(requestPayload = null) {
+    return launchBlockQuiz(firstAvailableConversationBlock(), requestPayload);
+  }
+
+  async function launchNextTopicQuiz(requestPayload = null) {
+    return launchBlockQuiz(nextIncompleteConversationBlock(), requestPayload);
+  }
+
   form?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!input || requestInFlight) {
+      return;
+    }
+    if (isFeedbackView()) {
+      const feedbackThread = feedbackConversation();
+      const feedbackPrompt = activeFeedbackPrompt(feedbackThread);
+      const trimmedFeedback = input.value.trim();
+      if (feedbackPrompt?.prompt_type === "waq") {
+        if (!trimmedFeedback) {
+          syncComposerState();
+          return;
+        }
+        input.value = "";
+        resizeComposerInput();
+        updateFeedbackThreadDraft(feedbackPrompt.prompt_key, "");
+        syncComposerState();
+        updateComposerClearance();
+        await postFeedbackAction(
+          "feedback_answer",
+          { prompt_key: feedbackPrompt.prompt_key, text_response: trimmedFeedback },
+          { focusComposer: true, minDurationMs: 500, scrollMode: "bottom" },
+        );
+        return;
+      }
+      if (feedbackThread?.status === "complete") {
+        await postFeedbackAction("feedback_restart", {}, { minDurationMs: 300, scrollMode: "bottom" });
+        return;
+      }
+      if (feedbackThread?.status !== "in_progress") {
+        await postFeedbackAction("feedback_start", {}, { minDurationMs: 300, scrollMode: "bottom" });
+      }
+      return;
+    }
+    if (isWelcomeView()) {
+      await launchWelcomeThreadQuiz();
       return;
     }
     const trimmed = input.value.trim();
@@ -5224,28 +7159,13 @@ if (previewRoot && previewDataNode) {
       resizeComposerInput();
       syncComposerState();
       updateComposerClearance();
-      const threadId = currentConversationKey();
       updateQuestionMessage(activeWaq.question_id, (message) => {
         message.draft_answer = "";
       });
-      if (threadId) {
-        setOptimisticUserMessage(threadId, trimmed);
-        setQuizLoading(threadId, true);
-        renderTranscript();
-      }
-      try {
-        await postPreviewAction(
-          "answer",
-          { question_id: activeWaq.question_id, answer_text: trimmed },
-          { focusComposer: true, minDurationMs: 900, scrollMode: "bottom" },
-        );
-      } finally {
-        if (threadId) {
-          setOptimisticUserMessage(threadId, "");
-          setQuizLoading(threadId, false);
-          renderTranscript();
-        }
-      }
+      await submitQuestionAnswer(
+        { question_id: activeWaq.question_id, answer_text: trimmed },
+        { focusComposer: true, minDurationMs: 900, optimisticText: trimmed, scrollMode: "bottom" },
+      );
       return;
     }
 
@@ -5253,22 +7173,13 @@ if (previewRoot && previewDataNode) {
       await sendCourseChatQuestion(trimmed, { clearComposer: true, focusComposer: true });
       return;
     }
-    input.blur();
-    const threadId = currentConversationKey();
-    if (threadId) {
-      setQuizLoading(threadId, true);
-      renderTranscript();
+    if (shouldOfferNextTopicCta()) {
+      await launchNextTopicQuiz();
+      return;
     }
-    let quizRequestSucceeded = false;
-    try {
-        quizRequestSucceeded = await postPreviewAction("quiz", null, { minDurationMs: 2000, scrollMode: "question" });
-    } finally {
-      if (threadId) {
-        setQuizLoading(threadId, false);
-        renderTranscript(quizRequestSucceeded ? "question" : "preserve");
-      }
-    }
+    await requestCurrentConversationQuiz();
   });
+
 
   quizMenuTrigger?.addEventListener("click", () => {
     if (requestInFlight || input?.value.trim()) {
@@ -5291,26 +7202,19 @@ if (previewRoot && previewDataNode) {
       const threadId = currentConversationKey();
       const questionType = button.dataset.quizType || "";
       closeQuizMenu();
-      renderPreview("preserve");
-      input?.blur();
-      if (threadId) {
-        setQuizLoading(threadId, true);
-        renderTranscript();
+      const requestPayload = questionType === "coding"
+        ? { coding_only: true }
+        : {
+            question_type: questionType,
+            ...(questionType === "num" ? { force_new: true } : {}),
+          };
+      if (isWelcomeView()) {
+        await launchWelcomeThreadQuiz(requestPayload);
+        return;
       }
-      let quizRequestSucceeded = false;
-      try {
-        const requestPayload = questionType === "coding"
-          ? { coding_only: true }
-          : {
-              question_type: questionType,
-              ...(questionType === "num" ? { force_new: true } : {}),
-            };
-        quizRequestSucceeded = await postPreviewAction("quiz", requestPayload, { minDurationMs: 2000, scrollMode: "question" });
-      } finally {
-        if (threadId) {
-          setQuizLoading(threadId, false);
-          renderTranscript(quizRequestSucceeded ? "question" : "preserve");
-        }
+      renderPreview("preserve");
+      if (threadId) {
+        await requestCurrentConversationQuiz(requestPayload);
       }
     });
   });
@@ -5322,10 +7226,34 @@ if (previewRoot && previewDataNode) {
     }
   });
 
+  function blockWaqPaste(event) {
+    if (!pendingWrittenQuestion()) {
+      return;
+    }
+    event.preventDefault();
+    setStatus("Please type written answers directly.");
+  }
+
+  input?.addEventListener("paste", blockWaqPaste);
+  input?.addEventListener("drop", blockWaqPaste);
+  input?.addEventListener("beforeinput", (event) => {
+    if (event.inputType === "insertFromPaste") {
+      blockWaqPaste(event);
+    }
+  });
+
   input?.addEventListener("input", () => {
+    clearAutoNextQuestionTimer();
     resizeComposerInput();
     syncComposerState();
     updateComposerClearance();
+    if (isFeedbackView()) {
+      const feedbackPrompt = activeFeedbackPrompt();
+      if (feedbackPrompt?.prompt_type === "waq") {
+        updateFeedbackThreadDraft(feedbackPrompt.prompt_key, input.value);
+      }
+      return;
+    }
     const activeWaq = pendingWrittenQuestion();
     if (!activeWaq) {
       return;
@@ -5358,11 +7286,32 @@ if (previewRoot && previewDataNode) {
           setStatus("Unable to update alignment right now.");
         }
       });
-    }, 120);
+    }, waqDraftDebounceMs);
+  });
+
+  feedbackSkipButton?.addEventListener("click", async () => {
+    if (requestInFlight || !isFeedbackView()) {
+      return;
+    }
+    const feedbackPrompt = activeFeedbackPrompt();
+    if (!feedbackPrompt || feedbackPrompt.prompt_type !== "waq") {
+      return;
+    }
+    input.value = "";
+    resizeComposerInput();
+    updateFeedbackThreadDraft(feedbackPrompt.prompt_key, "");
+    syncComposerState();
+    updateComposerClearance();
+    await postFeedbackAction(
+      "feedback_skip",
+      { prompt_key: feedbackPrompt.prompt_key },
+      { minDurationMs: 300, scrollMode: "bottom" },
+    );
   });
 
   resourceButtons.forEach((button) => {
     button.addEventListener("click", () => {
+      clearAutoNextQuestionTimer();
       closeHeaderMenu();
       appendResourceMessage(button.dataset.previewResource || "");
     });
@@ -5370,6 +7319,7 @@ if (previewRoot && previewDataNode) {
 
   conversationSwitcherButtons.forEach((button) => {
     button.addEventListener("click", () => {
+      clearAutoNextQuestionTimer();
       const nextMode = normalizeConversationListMode(button.dataset.previewConversationMode || "blocks");
       if (nextMode === currentConversationListMode()) {
         return;
@@ -5416,10 +7366,12 @@ if (previewRoot && previewDataNode) {
   });
 
   calculatorTrigger?.addEventListener("click", () => {
+    clearAutoNextQuestionTimer();
     openCalculatorMessage();
   });
 
   blockSearchInput?.addEventListener("input", () => {
+    clearAutoNextQuestionTimer();
     messengerSearchQuery = String(blockSearchInput.value || "");
     renderBlockSwitcher();
   });
@@ -5528,6 +7480,7 @@ if (previewRoot && previewDataNode) {
       return;
     }
     event.preventDefault();
+    clearAutoNextQuestionTimer();
     appendMetricMessage(
       metricButton.dataset.metricKey || "",
       metricButton.dataset.metricScope || "block",
@@ -5642,6 +7595,48 @@ if (previewRoot && previewDataNode) {
     updateMathOverflowState();
     requestTranscriptScrollButtonSync();
   });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      clearPageAwayBlurTimer();
+      recordPageAwayEvent("visibility_hidden", { keepalive: true });
+      return;
+    }
+    if (document.visibilityState === "visible") {
+      clearPageAwayBlurTimer();
+      pageAwaySentKeys.clear();
+      flushQueuedPageAwayEvents();
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    schedulePageAwayBlurEvent();
+  });
+
+  window.addEventListener("focus", () => {
+    clearPageAwayBlurTimer();
+    pageAwaySentKeys.clear();
+    flushQueuedPageAwayEvents();
+  });
+
+  window.addEventListener("pagehide", () => {
+    clearPageAwayBlurTimer();
+    recordPageAwayEvent("pagehide", { keepalive: true });
+  });
+
+  window.addEventListener("beforeunload", () => {
+    clearPageAwayBlurTimer();
+    recordPageAwayEvent("beforeunload", { keepalive: true });
+  });
+
+  syncEmbedViewportHeight();
+  if (isEmbedMode) {
+    window.addEventListener("resize", syncEmbedViewportHeight);
+    window.addEventListener("orientationchange", syncEmbedViewportHeight);
+    window.visualViewport?.addEventListener("resize", syncEmbedViewportHeight);
+    window.visualViewport?.addEventListener("scroll", syncEmbedViewportHeight);
+  }
+
   restoreActiveBlockId();
   if (isCollectionView() && collectionCount()) {
     conversationListMode = "collections";
@@ -5653,4 +7648,5 @@ if (previewRoot && previewDataNode) {
   }
   applySidebarState();
   renderPreview();
+  flushQueuedPageAwayEvents();
 }

@@ -7,6 +7,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 from django.conf import settings
 from django.db import transaction
+from django.utils import timezone
 from markdown import markdown
 from openai import OpenAI
 from openpyxl import load_workbook
@@ -14,7 +15,7 @@ from pypdf import PdfReader
 from docx import Document
 from pptx import Presentation
 
-from standalone.models import ContentAsset, ContentChunk, LearningObjective
+from standalone.models import ContentAsset, ContentChunk, LearningObjective, QuestionBankItem
 from standalone.services.guidance import sanitize_assistant_guidance
 from standalone.services.math_questions import extract_math_subtopic_objectives
 from standalone.services.symbol_heuristics import derive_symbol_heuristics_for_objectives
@@ -97,6 +98,8 @@ OBJECTIVE_STOPWORDS = {
     "with",
     "your",
 }
+
+ARCHIVED_QUESTION_OBJECTIVE_MATCH_THRESHOLD = 0.6
 OBJECTIVE_META_TERMS = {
     "chapter",
     "content",
@@ -393,6 +396,53 @@ def _objective_similarity_key(text: str) -> str:
     return " ".join((meaningful_tokens or tokens)[:12])
 
 
+def _objective_match_tokens(text: str) -> list[str]:
+    tokens = re.findall(r"[a-z0-9]+", sanitize_learning_objective(text).lower())
+    if tokens and tokens[0] in OBJECTIVE_ACTION_VERBS:
+        tokens = tokens[1:]
+    meaningful_tokens = [token for token in tokens if token not in OBJECTIVE_STOPWORDS and len(token) >= 4]
+    fallback_tokens = [token for token in tokens if token not in OBJECTIVE_STOPWORDS]
+    return meaningful_tokens or fallback_tokens or tokens
+
+
+def _objective_tokens_close(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if len(left) >= 5 and len(right) >= 5 and (left.startswith(right) or right.startswith(left)):
+        return True
+    return False
+
+
+def _objective_match_score(source_text: str, candidate_text: str) -> float:
+    source_key = _objective_similarity_key(source_text)
+    candidate_key = _objective_similarity_key(candidate_text)
+    if source_key and source_key == candidate_key:
+        return 1.0
+
+    source_tokens = _objective_match_tokens(source_text)
+    candidate_tokens = _objective_match_tokens(candidate_text)
+    if not source_tokens or not candidate_tokens:
+        return 0.0
+
+    matched_candidate_indexes: set[int] = set()
+    overlap = 0
+    for source_token in source_tokens:
+        for index, candidate_token in enumerate(candidate_tokens):
+            if index in matched_candidate_indexes:
+                continue
+            if _objective_tokens_close(source_token, candidate_token):
+                matched_candidate_indexes.add(index)
+                overlap += 1
+                break
+
+    if overlap <= 0:
+        return 0.0
+
+    precision = overlap / len(candidate_tokens)
+    recall = overlap / len(source_tokens)
+    return (2 * precision * recall) / (precision + recall)
+
+
 def _objective_candidate_score(text: str) -> int:
     tokens = re.findall(r"[a-z0-9]+", sanitize_learning_objective(text).lower())
     if not tokens:
@@ -418,6 +468,21 @@ def _source_keyword_set(text: str) -> set[str]:
         for token in re.findall(r"[a-z0-9]+", normalize_text(text).lower())
         if len(token) >= 4 and token not in OBJECTIVE_STOPWORDS
     }
+
+
+def _objective_like_line_count(text: str, max_items: int) -> int:
+    candidates: list[str] = []
+    for line in text.splitlines():
+        stripped = sanitize_learning_objective(line)
+        if 30 <= len(stripped) <= 180 and _objective_candidate_score(stripped) >= 2:
+            candidates.append(stripped)
+    return min(max_items, len(_dedupe_texts(candidates)))
+
+
+def _recommended_objective_count(text: str, max_items: int) -> int:
+    coverage_candidates = derive_learning_objectives_with_coverage(text, max_items=max_items)
+    evidence_count = max(len(coverage_candidates), _objective_like_line_count(text, max_items))
+    return max(3, min(max_items, evidence_count))
 
 
 def _objective_validation_errors(objectives: list[str], source_text: str, max_items: int) -> list[str]:
@@ -455,7 +520,9 @@ def _objective_validation_errors(objectives: list[str], source_text: str, max_it
         if generic_count >= 2 and overlap <= 3:
             errors.append(f"Objective {index} relies on generic umbrella wording.")
 
-    if len(objectives) < max_items and max_items >= 8 and len(source_keywords) >= 18:
+    recommended_items = _recommended_objective_count(source_text, max_items)
+    minimum_expected_items = max(3, min(max_items, (recommended_items * 3 + 3) // 4))
+    if recommended_items >= 8 and len(objectives) < minimum_expected_items:
         errors.append(f"Use more of the available objective slots when the source supports it, up to {max_items}.")
     return _dedupe_texts(errors)
 
@@ -544,7 +611,7 @@ def _block_objective_generation_guidance(block) -> str:
 def _objective_budget_for_text(text: str, minimum: int = 6, maximum: int = 16) -> int:
     sections = max(1, len(chunk_text(text, target_size=900)))
     paragraphs = len([paragraph for paragraph in normalize_text(text).split("\n\n") if paragraph.strip()])
-    line_candidates = len([line for line in text.splitlines() if sanitize_learning_objective(line)])
+    line_candidates = _objective_like_line_count(text, maximum)
     return max(minimum, min(maximum, max(sections * 3, line_candidates, max(0, paragraphs // 2))))
 
 
@@ -932,6 +999,103 @@ def resequence_learning_objectives(block, objectives: list[LearningObjective] | 
 
 
 @transaction.atomic
+def archive_block_questions(block) -> int:
+    questions = list(
+        block.question_bank_items.exclude(status=QuestionBankItem.Status.ARCHIVED)
+        .select_related("learning_objective")
+        .order_by("pk")
+    )
+    if not questions:
+        return 0
+
+    now = timezone.now()
+    for question in questions:
+        snapshot = sanitize_learning_objective(
+            question.objective_text_snapshot
+            or (question.learning_objective.text if question.learning_objective_id and question.learning_objective else "")
+        )
+        question.archived_from_status = str(question.status or "")
+        question.objective_text_snapshot = snapshot
+        question.status = QuestionBankItem.Status.ARCHIVED
+        question.archived_at = now
+        question.updated_at = now
+
+    QuestionBankItem.objects.bulk_update(
+        questions,
+        ["archived_from_status", "objective_text_snapshot", "status", "archived_at", "updated_at"],
+    )
+    return len(questions)
+
+
+@transaction.atomic
+def restore_archived_block_questions_for_objectives(block) -> int:
+    objectives = list(block.learning_objectives.order_by("position", "pk"))
+    if not objectives:
+        return 0
+
+    archived_questions = list(
+        block.question_bank_items.filter(status=QuestionBankItem.Status.ARCHIVED)
+        .select_related("learning_objective")
+        .order_by("pk")
+    )
+    if not archived_questions:
+        return 0
+
+    restorable_statuses = {
+        QuestionBankItem.Status.DRAFT,
+        QuestionBankItem.Status.APPROVED,
+        QuestionBankItem.Status.FLAGGED,
+    }
+    now = timezone.now()
+    updated_questions: list[QuestionBankItem] = []
+    for question in archived_questions:
+        source_text = sanitize_learning_objective(
+            question.objective_text_snapshot
+            or (question.learning_objective.text if question.learning_objective_id and question.learning_objective else "")
+        )
+        if not source_text:
+            continue
+
+        best_objective = None
+        best_score = 0.0
+        for objective in objectives:
+            score = _objective_match_score(source_text, objective.text)
+            if score > best_score:
+                best_score = score
+                best_objective = objective
+
+        if best_objective is None or best_score < ARCHIVED_QUESTION_OBJECTIVE_MATCH_THRESHOLD:
+            continue
+
+        restored_status = (
+            question.archived_from_status
+            if question.archived_from_status in restorable_statuses
+            else QuestionBankItem.Status.APPROVED
+        )
+        question.learning_objective = best_objective
+        question.objective_text_snapshot = sanitize_learning_objective(best_objective.text)
+        question.status = restored_status
+        question.archived_from_status = ""
+        question.archived_at = None
+        question.updated_at = now
+        updated_questions.append(question)
+
+    if updated_questions:
+        QuestionBankItem.objects.bulk_update(
+            updated_questions,
+            [
+                "learning_objective",
+                "objective_text_snapshot",
+                "status",
+                "archived_from_status",
+                "archived_at",
+                "updated_at",
+            ],
+        )
+    return len(updated_questions)
+
+
+@transaction.atomic
 def delete_block_and_resequence(block) -> None:
     course = block.course
 
@@ -1083,10 +1247,11 @@ def regenerate_block_descriptions_and_objectives(block, progress_callback=None, 
     block.summary = block_summary
     block.save(update_fields=["summary", "updated_at"])
     objective_count = _replace_block_objectives(block, assets[0], objectives, combined_text)
+    restored_question_count = restore_archived_block_questions_for_objectives(block)
     refresh_course_summary_from_blocks(block.course)
     if progress_callback:
         progress_callback(100)
-    return {"blocks": 1, "objectives": objective_count}
+    return {"blocks": 1, "objectives": objective_count, "restored_questions": restored_question_count}
 
 
 @transaction.atomic

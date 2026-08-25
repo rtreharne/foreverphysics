@@ -27,6 +27,29 @@ def env_str(name: str, default: str = "") -> str:
     return value or default
 
 
+def _latest_tree_mtime_version(*relative_dirs: str) -> str:
+    latest_mtime_ns = 0
+    for relative_dir in relative_dirs:
+        root = BASE_DIR / relative_dir
+        if not root.exists():
+            continue
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            try:
+                latest_mtime_ns = max(latest_mtime_ns, path.stat().st_mtime_ns)
+            except OSError:
+                continue
+    return str(latest_mtime_ns or 1)
+
+
+def default_static_asset_version() -> str:
+    configured = env_str("STATIC_ASSET_VERSION", "")
+    if configured:
+        return configured
+    return _latest_tree_mtime_version("standalone/static", "website/static")
+
+
 def env_int(name: str, default: int) -> int:
     value = os.getenv(name)
     if value is None:
@@ -128,7 +151,7 @@ USE_TZ = True
 
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
-STATIC_ASSET_VERSION = env_str("STATIC_ASSET_VERSION", "20260711b")
+STATIC_ASSET_VERSION = default_static_asset_version()
 STORAGES = {
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
     "staticfiles": {
@@ -182,7 +205,7 @@ CHAT_MAX_HISTORY_ITEMS = int(os.getenv("CHAT_MAX_HISTORY_ITEMS", "6"))
 CHAT_MAX_HISTORY_MESSAGE_LENGTH = int(os.getenv("CHAT_MAX_HISTORY_MESSAGE_LENGTH", "300"))
 
 EMAIL_BACKEND = os.getenv("EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend")
-DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "no-reply@bioboost.local")
+DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "no-reply@foreverphysics.local")
 
 STANDALONE_ENABLE_MAGIC_LINKS = env_bool("STANDALONE_ENABLE_MAGIC_LINKS", True)
 STANDALONE_ENABLE_SELF_ENROL = env_bool("STANDALONE_ENABLE_SELF_ENROL", True)
