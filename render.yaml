@@ -3,6 +3,7 @@ databases:
     databaseName: foreverphysics
     user: foreverphysics
     plan: basic-256mb
+    diskSizeGB: 1
     region: frankfurt
     postgresMajorVersion: "17"
     ipAllowList: []
