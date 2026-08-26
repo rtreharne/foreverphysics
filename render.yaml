@@ -1,28 +1,52 @@
+databases:
+  - name: foreverphysics-postgres-frankfurt
+    databaseName: foreverphysics
+    user: foreverphysics
+    plan: basic-256mb
+    region: frankfurt
+    postgresMajorVersion: "17"
+    ipAllowList: []
+
 services:
   - type: web
-    name: foreverphysics
+    name: foreverphysics-frankfurt
     runtime: docker
     plan: starter
-    region: oregon
+    region: frankfurt
     dockerfilePath: ./Dockerfile
+    preDeployCommand: /app/bin/render-pre-deploy.sh
     disk:
-      name: sqlite-data
+      name: media-data
       mountPath: /app/data
       sizeGB: 1
     domains:
-      - foreverphysics.example.com
-    healthCheckPath: /
+      - foreverphysics.com
+    healthCheckPath: /health/
     envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: foreverphysics-postgres-frankfurt
+          property: connectionString
       - key: DJANGO_SECRET_KEY
         generateValue: true
       - key: DJANGO_DEBUG
         value: "False"
       - key: DJANGO_ALLOWED_HOSTS
-        value: ".onrender.com,.foreverphysics.example.com"
+        value: ".onrender.com,foreverphysics.com,www.foreverphysics.com"
       - key: DJANGO_CSRF_TRUSTED_ORIGINS
-        value: "https://*.onrender.com,https://foreverphysics.example.com,https://www.foreverphysics.example.com"
-      - key: SQLITE_PATH
-        value: /app/data/db.sqlite3
+        value: "https://*.onrender.com,https://foreverphysics.com,https://www.foreverphysics.com"
+      - key: DJANGO_SECURE_HSTS_SECONDS
+        value: "31536000"
+      - key: DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS
+        value: "True"
+      - key: DJANGO_SECURE_HSTS_PRELOAD
+        value: "True"
+      - key: REQUIRE_DATABASE_URL
+        value: "True"
+      - key: RUN_MIGRATIONS_ON_STARTUP
+        value: "False"
+      - key: RUN_COLLECTSTATIC_ON_STARTUP
+        value: "False"
       - key: MEDIA_ROOT
         value: /app/data/media
       - key: FILE_UPLOAD_TEMP_DIR
@@ -30,7 +54,7 @@ services:
       - key: FILE_UPLOAD_MAX_MEMORY_SIZE
         value: "262144"
       - key: WEB_CONCURRENCY
-        value: "1"
+        value: "2"
       - key: GUNICORN_TIMEOUT
         value: "300"
       - key: LOCAL_BACKGROUND_JOB_STRATEGY

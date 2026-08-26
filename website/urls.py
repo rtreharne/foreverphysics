@@ -5,5 +5,6 @@ from . import views
 app_name = "website"
 
 urlpatterns = [
+    path("health/", views.health, name="health"),
     path("", views.home, name="home"),
 ]

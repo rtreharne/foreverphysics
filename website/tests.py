@@ -4,12 +4,43 @@ from pathlib import Path
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.db import DatabaseError
 from django.core.management import call_command
 from django.test import TestCase
 from django.urls import reverse
 
 from standalone.models import Course, CourseConfig, CourseDemoAccess
+from standalone.management.commands.export_legacy_data import replace_postgres_forbidden_nuls
 from website.views import OCR_PHYSICS_COURSE_SLUG
+
+
+class HealthCheckTests(TestCase):
+    def test_health_check_reports_database_ready(self):
+        response = self.client.get(reverse("website:health"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+
+    @patch("website.views.connection.cursor", side_effect=DatabaseError("database unavailable"))
+    def test_health_check_reports_database_failure_without_details(self, _cursor):
+        response = self.client.get(reverse("website:health"))
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"status": "unavailable"})
+        self.assertNotContains(response, "database unavailable", status_code=503)
+
+
+class LegacyDataExportTests(TestCase):
+    def test_postgresql_forbidden_nuls_are_replaced_recursively_and_counted(self):
+        replacement_counter = [0]
+
+        result = replace_postgres_forbidden_nuls(
+            {"text": "one\x00two", "nested": ["safe", {"value": "\x00"}]},
+            replacement_counter,
+        )
+
+        self.assertEqual(result, {"text": "one\ufffdtwo", "nested": ["safe", {"value": "\ufffd"}]})
+        self.assertEqual(replacement_counter, [2])
 
 
 class RootHomepageTests(TestCase):
@@ -138,3 +169,25 @@ class SettingsConfigurationTests(TestCase):
             spec.loader.exec_module(module)
 
         self.assertEqual(module.MEDIA_ROOT, "/tmp/foreverphysics-media-test")
+
+    def test_database_url_selects_postgresql_and_keeps_legacy_sqlite_readable(self):
+        settings_path = Path(__file__).resolve().parent.parent / "config" / "settings.py"
+        spec = importlib.util.spec_from_file_location("config_settings_database_url_test", settings_path)
+        module = importlib.util.module_from_spec(spec)
+        self.assertIsNotNone(spec.loader)
+
+        with patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "postgresql://foreverphysics:secret@postgres.internal:5432/foreverphysics",
+                "LEGACY_SQLITE_PATH": "/tmp/legacy-foreverphysics.sqlite3",
+            },
+            clear=False,
+        ):
+            spec.loader.exec_module(module)
+
+        self.assertEqual(module.DATABASES["default"]["ENGINE"], "django.db.backends.postgresql")
+        self.assertEqual(module.DATABASES["default"]["HOST"], "postgres.internal")
+        self.assertTrue(module.DATABASES["default"]["CONN_HEALTH_CHECKS"])
+        self.assertEqual(module.DATABASES["legacy_sqlite"]["ENGINE"], "django.db.backends.sqlite3")
+        self.assertEqual(module.DATABASES["legacy_sqlite"]["NAME"], "/tmp/legacy-foreverphysics.sqlite3")

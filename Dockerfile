@@ -16,7 +16,11 @@ RUN apt-get update && \
 
 COPY . /app
 
-RUN chmod +x /app/bin/render-start.sh
+RUN chmod +x /app/bin/render-start.sh /app/bin/render-pre-deploy.sh && \
+    DJANGO_SECRET_KEY=static-build-only \
+    DJANGO_DEBUG=False \
+    DJANGO_ALLOWED_HOSTS=localhost \
+    python manage.py collectstatic --noinput
 
 EXPOSE 10000
 

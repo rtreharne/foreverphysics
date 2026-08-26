@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 
+import dj_database_url
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -125,17 +126,32 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "config.wsgi.application"
 
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": env_str("SQLITE_PATH", str(BASE_DIR / "standalone.sqlite3")),
-        "OPTIONS": {
-            "timeout": max(1.0, env_float("SQLITE_TIMEOUT_SECONDS", 20.0)),
-        },
-    }
-}
-
 SQLITE_TIMEOUT_SECONDS = max(1.0, env_float("SQLITE_TIMEOUT_SECONDS", 20.0))
+DATABASE_URL = env_str("DATABASE_URL", "")
+if DATABASE_URL:
+    DATABASES = {
+        "default": dj_database_url.parse(
+            DATABASE_URL,
+            conn_max_age=env_int("DATABASE_CONN_MAX_AGE", 60),
+            conn_health_checks=True,
+        )
+    }
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": env_str("SQLITE_PATH", str(BASE_DIR / "standalone.sqlite3")),
+            "OPTIONS": {"timeout": SQLITE_TIMEOUT_SECONDS},
+        }
+    }
+
+LEGACY_SQLITE_PATH = env_str("LEGACY_SQLITE_PATH", "")
+if LEGACY_SQLITE_PATH:
+    DATABASES["legacy_sqlite"] = {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": LEGACY_SQLITE_PATH,
+        "OPTIONS": {"timeout": SQLITE_TIMEOUT_SECONDS},
+    }
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -169,6 +185,9 @@ if not DEBUG:
     SECURE_SSL_REDIRECT = True
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = env_int("DJANGO_SECURE_HSTS_SECONDS", 0)
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool("DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS", False)
+    SECURE_HSTS_PRELOAD = env_bool("DJANGO_SECURE_HSTS_PRELOAD", False)
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 AUTH_USER_MODEL = "standalone.User"

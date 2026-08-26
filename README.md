@@ -128,14 +128,14 @@ This repo includes:
 - `bin/render-start.sh`
 - `render.yaml`
 
-These are set up for a single Docker-based Render web service using a Blueprint from GitHub.
+These are set up for a Docker-based Render web service, managed PostgreSQL, and a media-only persistent disk in Frankfurt. See [the production hosting runbook](docs/production-hosting.md) for deployment and cutover instructions.
 
 ### Deploy from GitHub with a Render Blueprint
 
 1. Push this repository to GitHub.
 2. In Render, choose `New +` -> `Blueprint`.
 3. Connect the GitHub repository.
-4. Render will detect `render.yaml` and create one `starter` web service with a 1 GB persistent disk mounted at `/app/data`.
+4. Render will detect `render.yaml` and create the `foreverphysics-frankfurt` web service, the `foreverphysics-postgres-frankfurt` database, and a 1 GB media disk.
 5. When prompted, provide values for:
 
 ```text
@@ -149,61 +149,19 @@ OPENAI_API_KEY
 
 ### Runtime behavior on Render
 
-- The container runs `python manage.py migrate --noinput` on startup.
-- The container runs `python manage.py ensure_admin_user` on startup after migrations.
-- Static files are collected on startup and served by WhiteNoise.
-- SQLite data is stored at `/app/data/db.sqlite3`.
+- Render runs Django's production checks and database migrations as a pre-deploy command. A failed migration prevents the new release from receiving traffic.
+- The container runs `python manage.py ensure_admin_user` after the pre-deploy phase.
+- Static files are collected into the image and served by WhiteNoise.
+- Relational data is stored in managed PostgreSQL through `DATABASE_URL`.
 - Uploaded and imported files are stored at `/app/data/media`.
 - Gunicorn binds to Render's `PORT` environment variable.
-- The default Render blueprint pins `WEB_CONCURRENCY=1` to reduce SQLite lock contention in low-traffic demo environments.
-- The default Render blueprint also sets `LOCAL_BACKGROUND_JOB_STRATEGY=subprocess` and stores upload temp files under `/app/data/tmp/uploads` so large PDF imports do not lean on the default temp space or the Gunicorn worker thread.
+- `/health/` verifies that Django can query PostgreSQL without depending on course or demo data.
+- The Blueprint uses `LOCAL_BACKGROUND_JOB_STRATEGY=subprocess` and stores upload temp files under `/app/data/tmp/uploads`.
 
 ### Admin login on Render
 
 If `DJANGO_ADMIN_USERNAME` and `DJANGO_ADMIN_PASSWORD` are set, each startup will create or update that Django superuser automatically. You can then sign in at `/admin`.
 
-### Custom domain
+The public domain in the Blueprint is `foreverphysics.com`. Keep DNS pointed at the current service until the PostgreSQL import and preview acceptance checks in the runbook pass.
 
-The Render Blueprint uses `foreverphysics.example.com` as the example custom domain. Render automatically adds the corresponding `www.foreverphysics.example.com` host and redirects it to the root domain.
-
-Django is configured through `render.yaml` to accept:
-
-```text
-foreverphysics.example.com
-www.foreverphysics.example.com
-*.onrender.com
-```
-
-After deploying the Blueprint, finish setup in Render's Custom Domains section:
-
-1. Verify that `foreverphysics.example.com` is listed for the web service you deploy.
-2. Add the DNS records Render shows at your domain provider.
-3. Remove any conflicting `AAAA` records for the domain.
-4. Return to Render and click Verify.
-
-### Durable demo limitations
-
-This deployment shape is intentionally a single disk-backed web service so demos and early pilots can survive restarts and redeploys without introducing Postgres or object storage.
-
-It is a good fit for low-traffic demos, but it has important limits:
-
-- Only data written under `/app/data` persists across restarts and redeploys.
-- Render persistent disks are single-instance only, so this service is not designed for horizontal scaling.
-- Disk-backed Render services do not get zero-downtime deploys; a redeploy briefly stops the existing instance before the new one starts.
-- SQLite remains the application database, so this setup is suited to demos and pilots rather than higher-concurrency production workloads.
-
-### One-time cutover for an existing free or manual Render service
-
-If the currently running service is still using Render Free or an older manual setup:
-
-1. Upgrade or recreate it as the `starter` disk-backed service defined in `render.yaml`.
-2. Before the final cutover, copy any existing SQLite database into `/app/data/db.sqlite3`.
-3. If existing uploaded or imported files matter, copy the current `media/` directory into `/app/data/media/`.
-4. After the cutover, treat `render.yaml` as the source of truth and keep the Render dashboard configuration aligned with it.
-
-### If you later outgrow this deployment shape
-
-Use one of these:
-
-- Move relational data to Render Postgres
-- Move uploaded files to object storage
+The persistent disk is now used only for media. Because a Render disk attaches to one service instance, move media to object storage before horizontally scaling the web service.
